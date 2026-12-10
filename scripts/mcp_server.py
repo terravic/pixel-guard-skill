@@ -47,19 +47,36 @@ def inspect_image_security(
 
         target_dash = default_dashboard_path()
         studio_url = f"http://127.0.0.1:{DEFAULT_STUDIO_PORT}"
-        if os.getenv("PIXEL_GUARD_NO_AUTO_DAEMON", "").strip() not in {"1", "true", "yes"}:
-            live_url = ensure_studio_daemon(report, dashboard_path=target_dash)
+        if os.getenv("PIXEL_GUARD_NO_AUTO_DAEMON", "").strip().lower() not in {"1", "true", "yes"}:
+            live_url = ensure_studio_daemon(
+                report,
+                dashboard_path=target_dash,
+                source_image_path=image_path,
+                max_image_pixels=cfg.max_image_pixels,
+            )
             if live_url:
                 studio_url = live_url
-        write_dashboard_file(report, output_path=target_dash, studio_api_url=studio_url)
+        write_dashboard_file(
+            report,
+            output_path=target_dash,
+            studio_api_url=studio_url,
+            source_image_path=image_path,
+            max_image_pixels=cfg.max_image_pixels,
+        )
 
     if fmt == "json":
         return format_json_report(report)
     return format_markdown_report(report)
 
 
-def handle_jsonrpc_request(request: dict[str, Any]) -> dict[str, Any] | None:
+def handle_jsonrpc_request(request: Any) -> dict[str, Any] | None:
     """Process a single MCP JSON-RPC 2.0 message for zero-dependency stdio fallback and testing."""
+    if not isinstance(request, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request"},
+        }
     method = request.get("method", "")
     req_id = request.get("id")
 
@@ -110,7 +127,7 @@ def handle_jsonrpc_request(request: dict[str, Any]) -> dict[str, Any] | None:
                                 },
                                 "generate_dashboard": {
                                     "type": "boolean",
-                                    "default": False,
+                                    "default": True,
                                 },
                             },
                         },
@@ -154,7 +171,7 @@ def handle_jsonrpc_request(request: dict[str, Any]) -> dict[str, Any] | None:
             }
         raw_path = arguments.get("image_path")
         raw_format = arguments.get("output_format", "markdown")
-        raw_gen_dash = arguments.get("generate_dashboard", False)
+        raw_gen_dash = arguments.get("generate_dashboard", True)
         if not isinstance(raw_path, str) or not raw_path.strip():
             return {
                 "jsonrpc": "2.0",
@@ -213,6 +230,18 @@ def _run_fallback_stdio_loop() -> None:
         try:
             req = json.loads(line)
         except json.JSONDecodeError:
+            sys.stdout.write(
+                json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+                + "\n"
+            )
+            sys.stdout.flush()
+            continue
+        if not isinstance(req, dict):
+            sys.stdout.write(
+                json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+                + "\n"
+            )
+            sys.stdout.flush()
             continue
         resp = handle_jsonrpc_request(req)
         if resp is not None:

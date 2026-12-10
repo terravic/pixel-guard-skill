@@ -59,9 +59,17 @@ def extract_distinct_frames(image_path: str | Path, config: ScanConfig) -> list[
         try:
             with Image.open(image_path) as img:
                 is_tiff = (getattr(img, "format", "") or "").upper() == "TIFF"
+                max_raw_frames = config.max_frames * 4  # Bounded upper ceiling for static-hold skipping
                 for idx, raw_frame in enumerate(ImageSequence.Iterator(img)):
-                    if len(frames) >= config.max_frames:
-                        logger.debug("Reached max_frames=%d limit on %s", config.max_frames, image_path)
+                    if len(frames) >= config.max_frames or idx >= max_raw_frames:
+                        logger.debug(
+                            "Reached frame cap (distinct=%d/%d, raw=%d/%d) on %s",
+                            len(frames),
+                            config.max_frames,
+                            idx,
+                            max_raw_frames,
+                            image_path,
+                        )
                         break
 
                     fw, fh = raw_frame.size

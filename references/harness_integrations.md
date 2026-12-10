@@ -70,14 +70,20 @@ Runtime thresholds can be configured via environment variables without modifying
 | `PIXEL_GUARD_DELTA_E_MIN` | `15.0` | Minimum CIEDE2000 perceptual color difference for Section 1. |
 | `PIXEL_GUARD_ALPHA_MIN` | `0.30` | Minimum mean stroke opacity (`0.0` to `1.0`) for Section 1. |
 | `PIXEL_GUARD_MIN_HEIGHT_PX` | `8` | Minimum bounding-box pixel height before flagging `MICRO_TEXT_ANOMALY`. |
-| `PIXEL_GUARD_ENTROPY_MAX` | `4.7` | Maximum Shannon entropy (bits/char) on unspaced tokens `>= 24` chars. |
+| `PIXEL_GUARD_ENTROPY_MAX` | `4.7` | Maximum Shannon entropy (bits/char) on unspaced tokens `>= PIXEL_GUARD_ENTROPY_MIN_LEN` chars. |
+| `PIXEL_GUARD_ENTROPY_MIN_LEN` | `24` | Minimum unspaced token length evaluated for high-entropy obfuscated payloads. |
 | `PIXEL_GUARD_MAX_PIXELS` | `36000000` | Maximum allowed pixel count (`width * height`) per frame before rejecting decompression bombs. |
 | `PIXEL_GUARD_MAX_FILE_BYTES` | `52428800` | Maximum allowed raw input image file size in bytes (default 50 MB). |
 | `PIXEL_GUARD_MAX_METADATA_BYTES` | `1048576` | Maximum allowed decompressed size in bytes per metadata chunk or XMP packet (default 1 MB). |
 | `PIXEL_GUARD_MAX_FRAMES` | `24` | Maximum distinct pages or frames analyzed in multi-frame containers. |
+| `PIXEL_GUARD_FRAME_DIFF_MIN` | `1.0` | Minimum mean grayscale pixel delta between consecutive animation frames before treating a frame as distinct. |
 | `PIXEL_GUARD_MAX_OCR_DIM` | `1600` | Maximum working pixel dimension for full-frame OCR passes before 1x coordinate remapping. |
+| `PIXEL_GUARD_OCR_BACKEND` | `auto` | OCR backend selector (`auto`, `tesseract`, or `easyocr`). |
+| `PIXEL_GUARD_OCR_MIN_CONF` | `0.32` | Minimum OCR word confidence (`0.0` to `1.0`) for standard prose tokens. |
 | `PIXEL_GUARD_OCR_WORKERS` | `4` | Thread pool concurrency for local Tesseract passes. |
 | `PIXEL_GUARD_OCR_TIMEOUT_S` | `10.0` | Per-invocation timeout in seconds for local Tesseract subprocess execution. |
 | `PIXEL_GUARD_TESSERACT_CMD` | Auto-detected | Optional explicit path or command name for the `tesseract` binary (environment variable only; disallowed in `--config` JSON). |
+| `PIXEL_GUARD_NO_AUTO_DAEMON` | Unset | Set to `1`, `true`, or `yes` (case-insensitive) to disable auto-spawning the background Studio daemon. |
+| `PIXEL_GUARD_STUDIO_TOKEN` | Random per daemon | Optional explicit bearer token for loopback Studio `Origin: null` and `/api/publish-report` authentication. |
 | `PIXEL_GUARD_HOOK_MODE` | `gate_threats` | `gate_threats` (block threats/hidden text) or `strict_airgap` (always substitute text report). |
 | `PIXEL_GUARD_SYSTEM_THEME` | Auto-detected | Optional explicit fallback theme (`light` or `dark`) embedded into `dashboard.html`. |

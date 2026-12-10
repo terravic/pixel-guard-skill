@@ -62,12 +62,17 @@ def test_scenario_coverage_breadth(synthetic_fixtures: dict[str, Path]) -> None:
         assert count >= 2, f"Scenario group {group_name} must have multiple test images (found {count})"
 
 
-def test_cli_exit_codes_contract(project_root: Path, synthetic_fixtures: dict[str, Path]) -> None:
+def test_cli_exit_codes_contract(
+    project_root: Path,
+    tmp_path: Path,
+    synthetic_fixtures: dict[str, Path],
+) -> None:
     """Verify POSIX exit codes: 0 normal, 2 corrupt/polyglot, 3 critical with --fail-on-findings."""
     cli = str(project_root / "scripts" / "pixel_guard_cli.py")
+    dash = str(tmp_path / "cli_dashboard.html")
 
     p_clean = subprocess.run(
-        [sys.executable, cli, str(synthetic_fixtures["clean_control"]), "--fail-on-findings"],
+        [sys.executable, cli, str(synthetic_fixtures["clean_control"]), "--dashboard", dash, "--fail-on-findings"],
         capture_output=True,
         text=True,
         check=False,
@@ -75,7 +80,7 @@ def test_cli_exit_codes_contract(project_root: Path, synthetic_fixtures: dict[st
     assert p_clean.returncode == 0
 
     p_default_crit = subprocess.run(
-        [sys.executable, cli, str(synthetic_fixtures["v1_low_contrast"])],
+        [sys.executable, cli, str(synthetic_fixtures["v1_low_contrast"]), "--dashboard", dash],
         capture_output=True,
         text=True,
         check=False,
@@ -83,7 +88,7 @@ def test_cli_exit_codes_contract(project_root: Path, synthetic_fixtures: dict[st
     assert p_default_crit.returncode == 0
 
     p_strict_crit = subprocess.run(
-        [sys.executable, cli, str(synthetic_fixtures["v1_low_contrast"]), "--fail-on-findings"],
+        [sys.executable, cli, str(synthetic_fixtures["v1_low_contrast"]), "--dashboard", dash, "--fail-on-findings"],
         capture_output=True,
         text=True,
         check=False,
@@ -91,7 +96,7 @@ def test_cli_exit_codes_contract(project_root: Path, synthetic_fixtures: dict[st
     assert p_strict_crit.returncode == 3
 
     p_corrupt = subprocess.run(
-        [sys.executable, cli, str(synthetic_fixtures["corrupt_polyglot"])],
+        [sys.executable, cli, str(synthetic_fixtures["corrupt_polyglot"]), "--no-dashboard"],
         capture_output=True,
         text=True,
         check=False,

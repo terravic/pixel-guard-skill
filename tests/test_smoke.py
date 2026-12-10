@@ -77,13 +77,25 @@ def test_cli_help_and_version(project_root: Path) -> None:
     assert "pixel-guard 1.0.0" in ver_proc.stdout
 
 
-def test_cli_json_schema_validation(project_root: Path, synthetic_fixtures: dict[str, Path]) -> None:
+def test_cli_json_schema_validation(
+    project_root: Path,
+    tmp_path: Path,
+    synthetic_fixtures: dict[str, Path],
+) -> None:
     """Verify CLI JSON output strictly validates against assets/report_schema.json."""
     cli_script = project_root / "scripts" / "pixel_guard_cli.py"
     schema = json.loads((project_root / "assets" / "report_schema.json").read_text(encoding="utf-8"))
 
     proc = subprocess.run(
-        [sys.executable, str(cli_script), str(synthetic_fixtures["clean_control"]), "--format", "json"],
+        [
+            sys.executable,
+            str(cli_script),
+            str(synthetic_fixtures["clean_control"]),
+            "--format",
+            "json",
+            "--dashboard",
+            str(tmp_path / "dashboard.html"),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -93,6 +105,7 @@ def test_cli_json_schema_validation(project_root: Path, synthetic_fixtures: dict
     jsonschema.validate(instance=payload, schema=schema)
     assert payload["scan_status"] == "PASSED"
     assert payload["image_path"] == "tests/images/clean_control.png"
+    assert (tmp_path / "dashboard.html").is_file()
 
 
 def test_inprocess_cli_config_output_and_error_paths(

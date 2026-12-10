@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 from pathlib import Path
@@ -122,10 +123,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validate_port(flag_name: str, port: int) -> None:
+    if not (1 <= port <= 65535):
+        raise ValidationError(
+            f"Invalid {flag_name}={port}; expected an integer port between 1 and 65535.",
+            error_code="INVALID_CONFIGURATION",
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Execute the pixel-guard CLI and return a deterministic POSIX exit code."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            reconfigure = getattr(stream, "reconfigure", None)
+            if callable(reconfigure):
+                try:
+                    reconfigure(encoding="utf-8", errors="replace")
+                except OSError:
+                    pass
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.WARNING,
@@ -134,6 +152,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     try:
+        _validate_port("--studio-port", args.studio_port)
+        if args.sse_port is not None:
+            _validate_port("--sse-port", args.sse_port)
+        if not math.isfinite(args.studio_idle_timeout) or args.studio_idle_timeout < 0:
+            raise ValidationError(
+                f"Invalid --studio-idle-timeout={args.studio_idle_timeout}; expected a non-negative finite number.",
+                error_code="INVALID_CONFIGURATION",
+            )
+
         if args.config:
             cfg = ScanConfig.from_json_file(Path(args.config))
         else:
@@ -158,6 +185,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dashboard_file_path=dash_target,
                 config=cfg,
                 idle_timeout_seconds=args.studio_idle_timeout,
+                source_image_path=args.image_path,
             )
             try:
                 server.serve_forever()
@@ -192,13 +220,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             no_auto_daemon = (
                 args.static_only
                 or args.sse_port is not None
-                or os.getenv("PIXEL_GUARD_NO_AUTO_DAEMON", "").strip() in {"1", "true", "yes"}
+                or os.getenv("PIXEL_GUARD_NO_AUTO_DAEMON", "").strip().lower() in {"1", "true", "yes"}
             )
             if not no_auto_daemon:
                 live_url = ensure_studio_daemon(
                     report,
                     dashboard_path=target_dash,
                     port=args.studio_port,
+                    source_image_path=args.image_path,
+                    max_image_pixels=cfg.max_image_pixels,
                 )
                 if live_url:
                     studio_url = live_url
@@ -206,6 +236,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report,
                 output_path=target_dash,
                 studio_api_url=studio_url,
+                source_image_path=args.image_path,
+                max_image_pixels=cfg.max_image_pixels,
             )
 
         if args.sse_port is not None:
@@ -220,6 +252,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 port=args.sse_port,
                 dashboard_file_path=dash_target,
                 config=cfg,
+                source_image_path=args.image_path,
             )
             sys.stderr.write(
                 f"Serving pixel-guard Studio at http://{server.host}:{server.port}/dashboard.html (Ctrl+C to stop)\n"

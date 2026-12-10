@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -47,16 +48,43 @@ from .validator import PIL_LIMIT_LOCK
 logger = logging.getLogger("pixel_guard.dashboard")
 
 DEFAULT_STUDIO_PORT = 18765
-_MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB ceiling
 _MAX_PREVIEW_DIM = 1280
 _MAX_PREVIEW_PAGES = 24
 _MAX_SSE_CLIENTS = 16
+_SSE_HEARTBEAT_SECONDS = 5.0
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 _DATA_URI_PNG_RE = re.compile(r"^data:image/png;base64,[A-Za-z0-9+/=]+$")
 _SCRIPT_TAG_RE = re.compile(
     r"(<script id=\"pixel-guard-app-script\">)(.*?)(</script>)",
     re.DOTALL,
 )
+_TEMPLATE_PLACEHOLDER_RE = re.compile(
+    r"__PIXEL_GUARD_(?:CSP_META|JSON_PAYLOAD|STUDIO_URL|STUDIO_TOKEN)__"
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects on internal loopback Studio probes and publishes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+_LOOPBACK_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def _safe_script_json(obj: Any) -> str:
+    """Serialize JSON safely for embedding inside HTML <script> elements."""
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 _SUPPORTED_EXTS = {
     ".png",
     ".jpg",
@@ -134,12 +162,15 @@ def _validate_loopback_url(url: str) -> str:
     fallback = f"http://127.0.0.1:{DEFAULT_STUDIO_PORT}"
     try:
         parsed = urllib.parse.urlparse(url.strip())
+        raw_port = parsed.port
     except ValueError:
         return fallback
-    if parsed.scheme != "http" or (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}:
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "http" or host not in {"127.0.0.1", "localhost", "::1"}:
         return fallback
-    port = parsed.port or DEFAULT_STUDIO_PORT
-    host = parsed.hostname or "127.0.0.1"
+    port = raw_port if raw_port is not None else DEFAULT_STUDIO_PORT
+    if not (1 <= port <= 65535):
+        return fallback
     if ":" in host:
         host = f"[{host}]"
     return f"http://{host}:{port}"
@@ -166,14 +197,20 @@ def _write_studio_token(port: int, token: str) -> None:
     if not token:
         return
     token_path = _token_file_for_port(port)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    tmp_name: str | None = None
     try:
-        fd = os.open(str(token_path), flags, 0o600)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{token_path.name}.", dir=str(token_path.parent))
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(token)
-        os.chmod(token_path, 0o600)
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, token_path)
     except OSError as exc:
         logger.debug("Could not persist studio token file: %s", exc)
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def read_studio_token(port: int) -> str:
@@ -579,6 +616,7 @@ def render_dashboard_html_with_csp(
     studio_api_url: str = f"http://127.0.0.1:{DEFAULT_STUDIO_PORT}",
     source_image_path: str | Path | None = None,
     studio_token: str | None = None,
+    max_image_pixels: int = 36_000_000,
 ) -> tuple[str, str]:
     """Render self-contained dashboard.html alongside its exact SHA-256 Content-Security-Policy header."""
     safe_url = _validate_loopback_url(studio_api_url)
@@ -587,19 +625,27 @@ def render_dashboard_html_with_csp(
         parsed = urllib.parse.urlparse(safe_url)
         effective_token = read_studio_token(parsed.port or DEFAULT_STUDIO_PORT)
 
-    enriched = attach_dashboard_previews(report, source_image_path=source_image_path)
-    payload_json = json.dumps(enriched, ensure_ascii=False).replace("</", "<\\/")
-    url_json = json.dumps(safe_url, ensure_ascii=False).replace("</", "<\\/")
-    token_json = json.dumps(effective_token or "", ensure_ascii=False).replace("</", "<\\/")
+    enriched = attach_dashboard_previews(
+        report,
+        source_image_path=source_image_path,
+        max_image_pixels=max_image_pixels,
+    )
+    payload_json = _safe_script_json(enriched)
+    url_json = _safe_script_json(safe_url)
+    token_json = _safe_script_json(effective_token or "")
 
-    rendered = DASHBOARD_HTML_TEMPLATE.replace("__PIXEL_GUARD_JSON_PAYLOAD__", payload_json)
-    rendered = rendered.replace("__PIXEL_GUARD_STUDIO_URL__", url_json)
-    rendered = rendered.replace("__PIXEL_GUARD_STUDIO_TOKEN__", token_json)
-
-    match = _SCRIPT_TAG_RE.search(rendered)
-    if match:
+    script_match = _SCRIPT_TAG_RE.search(DASHBOARD_HTML_TEMPLATE)
+    if script_match:
+        script_subs = {
+            "__PIXEL_GUARD_STUDIO_URL__": url_json,
+            "__PIXEL_GUARD_STUDIO_TOKEN__": token_json,
+        }
+        rendered_script = _TEMPLATE_PLACEHOLDER_RE.sub(
+            lambda m: script_subs.get(m.group(0), m.group(0)),
+            script_match.group(2),
+        )
         script_hash = base64.b64encode(
-            hashlib.sha256(match.group(2).encode("utf-8")).digest()
+            hashlib.sha256(rendered_script.encode("utf-8")).digest()
         ).decode("ascii")
         script_src = f"'sha256-{script_hash}'"
     else:
@@ -608,10 +654,19 @@ def render_dashboard_html_with_csp(
     csp_meta = (
         f"default-src 'none'; script-src {script_src}; style-src 'unsafe-inline'; "
         "img-src data:; font-src 'self' data:; "
-        "connect-src 'self' http://127.0.0.1:* http://localhost:*; "
+        "connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*; "
         "object-src 'none'; base-uri 'none'; form-action 'none'"
     )
-    rendered = rendered.replace("__PIXEL_GUARD_CSP_META__", csp_meta)
+    replacements = {
+        "__PIXEL_GUARD_CSP_META__": csp_meta,
+        "__PIXEL_GUARD_JSON_PAYLOAD__": payload_json,
+        "__PIXEL_GUARD_STUDIO_URL__": url_json,
+        "__PIXEL_GUARD_STUDIO_TOKEN__": token_json,
+    }
+    rendered = _TEMPLATE_PLACEHOLDER_RE.sub(
+        lambda m: replacements[m.group(0)],
+        DASHBOARD_HTML_TEMPLATE,
+    )
     csp_header = f"{csp_meta}; frame-ancestors 'none'"
     return rendered, csp_header
 
@@ -621,6 +676,7 @@ def render_dashboard_html(
     studio_api_url: str = f"http://127.0.0.1:{DEFAULT_STUDIO_PORT}",
     source_image_path: str | Path | None = None,
     studio_token: str | None = None,
+    max_image_pixels: int = 36_000_000,
 ) -> str:
     """Render self-contained dashboard.html populated with empirical ScanReport data and previews."""
     html, _ = render_dashboard_html_with_csp(
@@ -628,6 +684,7 @@ def render_dashboard_html(
         studio_api_url=studio_api_url,
         source_image_path=source_image_path,
         studio_token=studio_token,
+        max_image_pixels=max_image_pixels,
     )
     return html
 
@@ -638,19 +695,34 @@ def write_dashboard_file(
     studio_api_url: str = f"http://127.0.0.1:{DEFAULT_STUDIO_PORT}",
     source_image_path: str | Path | None = None,
     studio_token: str | None = None,
+    max_image_pixels: int = 36_000_000,
 ) -> Path:
-    """Write standalone dashboard.html (defaulting to root dashboard.html) and return its Path."""
+    """Atomically write standalone dashboard.html (defaulting to root dashboard.html) and return its Path."""
     out = Path(output_path) if output_path is not None else default_dashboard_path()
     html = render_dashboard_html(
         report,
         studio_api_url=studio_api_url,
         source_image_path=source_image_path,
         studio_token=studio_token,
+        max_image_pixels=max_image_pixels,
     )
+    tmp_name: str | None = None
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(html, encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", dir=str(out.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(html)
+        try:
+            os.chmod(tmp_name, 0o644)
+        except OSError:
+            pass
+        os.replace(tmp_name, out)
     except OSError as exc:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
         raise PixelGuardError(f"Unable to write dashboard file {to_project_relative_path(out)}: {exc}") from exc
     return out.resolve()
 
@@ -667,14 +739,19 @@ class DashboardSSEServer:
         config: ScanConfig | None = None,
         idle_timeout_seconds: float | None = None,
         studio_token: str | None = None,
+        source_image_path: str | Path | None = None,
     ) -> None:
         self._config = config or ScanConfig.from_env()
         self._report_dict: dict[str, Any] = attach_dashboard_previews(
             initial_report,
+            source_image_path=source_image_path,
             max_image_pixels=self._config.max_image_pixels,
         )
         self._lock = threading.Lock()
         self._sse_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._serving = threading.Event()
+        self._serve_thread: threading.Thread | None = None
         self._active_sse_clients = 0
         self._version = 1
         self._last_activity = time.monotonic()
@@ -702,8 +779,7 @@ class DashboardSSEServer:
 
     def _idle_watchdog(self) -> None:
         assert self._idle_timeout is not None
-        while True:
-            time.sleep(5.0)
+        while not self._stop_event.wait(5.0):
             if (time.monotonic() - self._last_activity) > self._idle_timeout:
                 logger.info("Dashboard Studio server idle timeout reached; shutting down.")
                 self.shutdown()
@@ -722,22 +798,26 @@ class DashboardSSEServer:
             max_image_pixels=self._config.max_image_pixels,
         )
         with self._lock:
+            target_file = (
+                dashboard_target.resolve()
+                if dashboard_target is not None
+                else self._dashboard_file_path
+            )
+
+        if target_file is not None:
+            write_dashboard_file(
+                enriched,
+                output_path=target_file,
+                studio_api_url=self.api_url,
+                studio_token=self.studio_token,
+                max_image_pixels=self._config.max_image_pixels,
+            )
+
+        with self._lock:
             self._report_dict = enriched
             self._version += 1
             if dashboard_target is not None:
-                self._dashboard_file_path = dashboard_target.resolve()
-            target_file = self._dashboard_file_path
-
-        if target_file is not None:
-            try:
-                write_dashboard_file(
-                    enriched,
-                    output_path=target_file,
-                    studio_api_url=self.api_url,
-                    studio_token=self.studio_token,
-                )
-            except PixelGuardError as exc:
-                logger.warning("Could not persist updated dashboard to %s: %s", target_file.name, exc)
+                self._dashboard_file_path = target_file
 
         return enriched
 
@@ -785,10 +865,11 @@ class DashboardSSEServer:
                 if origin is None:
                     return True, None
 
-                if origin in server_ref._allowed_origins():
-                    return True, origin
+                origin_clean = origin.strip()
+                if origin_clean.lower() in server_ref._allowed_origins():
+                    return True, origin_clean
 
-                if origin == "null":
+                if origin_clean == "null":
                     if not require_token_on_null:
                         return True, "null"
                     provided = (self.headers.get("X-Pixel-Guard-Token") or "").strip()
@@ -866,7 +947,7 @@ class DashboardSSEServer:
                 clean_path = parsed_url.path
                 query_params = urllib.parse.parse_qs(parsed_url.query)
 
-                require_null_token = clean_path not in {"/", "/dashboard.html", "/index.html", "/api/health"}
+                require_null_token = clean_path != "/api/health"
                 ok, allowed_origin = self._authorize_request(
                     query_params=query_params,
                     require_token_on_null=require_null_token,
@@ -881,10 +962,12 @@ class DashboardSSEServer:
                         report_dict,
                         studio_api_url=server_ref.api_url,
                         studio_token=server_ref.studio_token,
+                        max_image_pixels=server_ref._config.max_image_pixels,
                     )
                     body = html_str.encode("utf-8")
                     self.send_response(200)
-                    self._send_security_headers(allowed_origin, csp=csp_header, include_cors=True)
+                    # Never expose token-bearing HTML across CORS (especially Origin: null)
+                    self._send_security_headers(None, csp=csp_header, include_cors=False)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
@@ -932,15 +1015,17 @@ class DashboardSSEServer:
                             return
                         server_ref._active_sse_clients += 1
 
+                    self.close_connection = True
                     try:
                         self.send_response(200)
                         self._send_security_headers(allowed_origin, include_cors=True)
                         self.send_header("Content-Type", "text/event-stream")
                         self.send_header("Cache-Control", "no-cache")
-                        self.send_header("Connection", "keep-alive")
+                        self.send_header("Connection", "close")
                         self.end_headers()
                         last_ver = -1
-                        while True:
+                        last_ping = time.monotonic()
+                        while not server_ref._stop_event.is_set():
                             report_dict, ver = server_ref._get_snapshot()
                             if ver != last_ver:
                                 last_ver = ver
@@ -948,7 +1033,20 @@ class DashboardSSEServer:
                                 msg = f"event: scan_update\ndata: {data}\n\n".encode("utf-8")
                                 self.wfile.write(msg)
                                 self.wfile.flush()
-                            time.sleep(0.4)
+                                last_ping = time.monotonic()
+                            elif (time.monotonic() - last_ping) >= _SSE_HEARTBEAT_SECONDS:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                last_ping = time.monotonic()
+                            # Wake immediately on peer FIN/EOF while polling stop_event every 100ms
+                            try:
+                                readable, _, _ = select.select([self.connection], [], [], 0.1)
+                                if readable and self.connection.recv(1, socket.MSG_PEEK) == b"":
+                                    break
+                            except BlockingIOError:
+                                pass
+                            except (OSError, ValueError):
+                                break
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         return
                     finally:
@@ -985,13 +1083,25 @@ class DashboardSSEServer:
                     )
                     return
 
-                if content_len <= 0 or content_len > _MAX_UPLOAD_BYTES:
+                max_upload_bytes = server_ref._config.max_file_bytes
+                if content_len <= 0:
                     self._send_json(
                         400,
                         {
                             "error": True,
                             "error_code": "PAYLOAD_SIZE_ERROR",
-                            "message": f"Request payload must be between 1 byte and {_MAX_UPLOAD_BYTES} bytes.",
+                            "message": f"Request payload must be between 1 byte and {max_upload_bytes} bytes.",
+                        },
+                        allowed_origin=allowed_origin,
+                    )
+                    return
+                if content_len > max_upload_bytes:
+                    self._send_json(
+                        413,
+                        {
+                            "error": True,
+                            "error_code": "PAYLOAD_SIZE_ERROR",
+                            "message": f"Request payload exceeds configured limit ({max_upload_bytes} bytes).",
                         },
                         allowed_origin=allowed_origin,
                     )
@@ -1150,13 +1260,37 @@ class DashboardSSEServer:
 
                     dash_target: Path | None = None
                     if dash_target_str:
-                        candidate_dash = Path(dash_target_str.strip())
+                        cleaned_dash = dash_target_str.strip()
+                        if "\x00" in cleaned_dash:
+                            self._send_json(
+                                403,
+                                {
+                                    "error": True,
+                                    "error_code": "PATH_OUTSIDE_WORKSPACE",
+                                    "message": "dashboard_path contains illegal null byte.",
+                                },
+                                allowed_origin=allowed_origin,
+                            )
+                            return
+                        candidate_dash = Path(cleaned_dash)
                         root = get_project_root().resolve()
-                        resolved_dash = (
-                            (root / candidate_dash).resolve()
-                            if not candidate_dash.is_absolute()
-                            else candidate_dash.resolve()
-                        )
+                        try:
+                            resolved_dash = (
+                                (root / candidate_dash).resolve()
+                                if not candidate_dash.is_absolute()
+                                else candidate_dash.resolve()
+                            )
+                        except (OSError, ValueError):
+                            self._send_json(
+                                400,
+                                {
+                                    "error": True,
+                                    "error_code": "INVALID_PATH",
+                                    "message": "Invalid dashboard_path.",
+                                },
+                                allowed_origin=allowed_origin,
+                            )
+                            return
                         is_current_target = resolved_dash == server_ref._dashboard_file_path
                         is_workspace_html = (
                             resolved_dash.is_relative_to(root)
@@ -1173,9 +1307,32 @@ class DashboardSSEServer:
                                 allowed_origin=allowed_origin,
                             )
                             return
+                        if resolved_dash.is_dir():
+                            self._send_json(
+                                400,
+                                {
+                                    "error": True,
+                                    "error_code": "INVALID_DASHBOARD_TARGET",
+                                    "message": "dashboard_path must refer to a file, not a directory.",
+                                },
+                                allowed_origin=allowed_origin,
+                            )
+                            return
                         dash_target = resolved_dash
 
-                    updated_dict = server_ref.update_report(validated_report, dashboard_target=dash_target)
+                    try:
+                        updated_dict = server_ref.update_report(validated_report, dashboard_target=dash_target)
+                    except PixelGuardError as exc:
+                        self._send_json(
+                            500,
+                            {
+                                "error": True,
+                                "error_code": "DASHBOARD_WRITE_ERROR",
+                                "message": _sanitize_error_message(str(exc)),
+                            },
+                            allowed_origin=allowed_origin,
+                        )
+                        return
                     self._send_json(
                         200,
                         {"status": "published", "image_filename": updated_dict.get("image_filename")},
@@ -1195,18 +1352,38 @@ class DashboardSSEServer:
         return _Handler
 
     def serve_forever(self) -> None:
-        self._httpd.serve_forever()
+        self._serve_thread = threading.current_thread()
+        self._serving.set()
+        try:
+            self._httpd.serve_forever()
+        finally:
+            self._serving.clear()
 
     def shutdown(self) -> None:
+        self._stop_event.set()
         _clear_studio_token(self.port, self.studio_token)
-        threading.Thread(target=self._httpd.shutdown, daemon=True).start()
-        self._httpd.server_close()
+
+        def _stop() -> None:
+            try:
+                if self._serving.is_set():
+                    self._httpd.shutdown()
+            finally:
+                self._httpd.server_close()
+
+        if self._serving.is_set() and threading.current_thread() is self._serve_thread:
+            threading.Thread(target=_stop, daemon=True).start()
+        else:
+            _stop()
 
 
 def _assert_loopback_api_url(api_url: str) -> str:
     """Ensure internal loopback probes/publishes strictly target 127.0.0.1."""
-    parsed = urllib.parse.urlparse(api_url)
-    if parsed.scheme != "http" or parsed.hostname != "127.0.0.1":
+    try:
+        parsed = urllib.parse.urlparse(api_url)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValidationError("Studio API URL has an invalid port.", error_code="INVALID_LOOPBACK_URL") from exc
+    if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or (port is not None and not (1 <= port <= 65535)):
         raise ValidationError("Studio API URL must target http://127.0.0.1.", error_code="INVALID_LOOPBACK_URL")
     return api_url.rstrip("/")
 
@@ -1215,13 +1392,13 @@ def _probe_studio_health(api_url: str, timeout: float = 0.35) -> bool:
     """Return True if a pixel-guard Studio server with /api/browse responds at api_url."""
     try:
         base = _assert_loopback_api_url(api_url)
-        with urllib.request.urlopen(f"{base}/api/health", timeout=timeout) as resp:
+        with _LOOPBACK_OPENER.open(f"{base}/api/health", timeout=timeout) as resp:
             if resp.status != 200:
                 return False
             data = json.loads(resp.read().decode("utf-8"))
             if data.get("skill") != "pixel-guard":
                 return False
-        with urllib.request.urlopen(f"{base}/api/browse", timeout=timeout) as b_resp:
+        with _LOOPBACK_OPENER.open(f"{base}/api/browse", timeout=timeout) as b_resp:
             return b_resp.status == 200
     except (urllib.error.URLError, OSError, ValueError, ValidationError):
         return False
@@ -1238,14 +1415,24 @@ def _is_tcp_port_free(port: int) -> bool:
             return False
 
 
-def _publish_to_running_studio(api_url: str, report: ScanReport, dashboard_path: Path) -> bool:
+def _publish_to_running_studio(
+    api_url: str,
+    report: ScanReport,
+    dashboard_path: Path,
+    source_image_path: str | Path | None = None,
+    max_image_pixels: int = 36_000_000,
+) -> bool:
     """Push a newly generated ScanReport (with image previews) into an already-running Studio daemon."""
     try:
         base = _assert_loopback_api_url(api_url)
     except ValidationError:
         return False
 
-    enriched = attach_dashboard_previews(report)
+    enriched = attach_dashboard_previews(
+        report,
+        source_image_path=source_image_path,
+        max_image_pixels=max_image_pixels,
+    )
     root = get_project_root().resolve()
     resolved_dash = dashboard_path.resolve()
     dash_arg: str | None = (
@@ -1271,7 +1458,7 @@ def _publish_to_running_studio(api_url: str, report: ScanReport, dashboard_path:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=2.5) as resp:
+        with _LOOPBACK_OPENER.open(req, timeout=2.5) as resp:
             return resp.status == 200
     except (urllib.error.URLError, OSError):
         return False
@@ -1282,16 +1469,26 @@ def ensure_studio_daemon(
     dashboard_path: str | Path | None = None,
     port: int = DEFAULT_STUDIO_PORT,
     idle_timeout_seconds: float = 3600.0,
+    source_image_path: str | Path | None = None,
+    max_image_pixels: int = 36_000_000,
 ) -> str | None:
     """Ensure a local background Studio server is running, automatically skipping busy ports."""
     resolved_dash = (Path(dashboard_path) if dashboard_path is not None else default_dashboard_path()).resolve()
 
     free_port: int | None = None
-    for candidate_port in range(port, port + 20):
+    for candidate_port in range(port, min(port + 20, 65536)):
         candidate_url = f"http://127.0.0.1:{candidate_port}"
         if _probe_studio_health(candidate_url):
-            _publish_to_running_studio(candidate_url, report, resolved_dash)
-            return candidate_url
+            if _publish_to_running_studio(
+                candidate_url,
+                report,
+                resolved_dash,
+                source_image_path=source_image_path,
+                max_image_pixels=max_image_pixels,
+            ):
+                return candidate_url
+            logger.debug("Running Studio at %s rejected publish; searching for another port.", candidate_url)
+            continue
         if free_port is None and _is_tcp_port_free(candidate_port):
             free_port = candidate_port
 
@@ -1301,6 +1498,12 @@ def ensure_studio_daemon(
     cli_script = get_project_root() / "scripts" / "pixel_guard_cli.py"
     if not cli_script.is_file():
         return None
+
+    daemon_image_arg = (
+        str(Path(source_image_path).resolve())
+        if source_image_path is not None
+        else report.image_path
+    )
 
     api_url = f"http://127.0.0.1:{free_port}"
     daemon_token = secrets.token_urlsafe(32)
@@ -1319,26 +1522,38 @@ def ensure_studio_daemon(
         "--studio-idle-timeout",
         str(int(idle_timeout_seconds)),
         "--",
-        report.image_path,
+        daemon_image_arg,
     ]
-    try:
-        subprocess.Popen(
-            cmd,
-            cwd=str(get_project_root()),
-            env=child_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(get_project_root()),
+        "env": child_env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         )
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
     except OSError as exc:
         logger.debug("Could not spawn background Studio daemon: %s", exc)
+        _clear_studio_token(free_port, daemon_token)
         return None
 
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            logger.debug("Background Studio daemon exited early with code %s", proc.returncode)
+            break
         if _probe_studio_health(api_url, timeout=0.25):
             return api_url
         time.sleep(0.08)
 
+    _clear_studio_token(free_port, daemon_token)
     return None

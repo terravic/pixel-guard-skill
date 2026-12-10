@@ -3,15 +3,31 @@
 from __future__ import annotations
 
 import json
+import re
 
 from .models import ScanReport
+
+
+def _single_line(text: str) -> str:
+    """Collapse CR/LF line breaks into single spaces so untrusted text cannot forge Markdown blocks."""
+    return " ".join(text.replace("\r", "\n").splitlines()).strip()
+
+
+def _md_code_span(text: str) -> str:
+    """Format text as a single-line CommonMark inline code span safely fencing internal backticks."""
+    cleaned = _single_line(text)
+    longest_run = max((len(m.group(0)) for m in re.finditer(r"`+", cleaned)), default=0)
+    fence = "`" * (longest_run + 1)
+    if cleaned.startswith("`") or cleaned.endswith("`"):
+        return f"{fence} {cleaned} {fence}"
+    return f"{fence}{cleaned}{fence}"
 
 
 def format_markdown_report(report: ScanReport) -> str:
     """Format a ScanReport into the strict two-section Markdown specification."""
     channels_str = ", ".join(report.analyzed_channels)
     lines: list[str] = [
-        f"# pixel-guard Analysis Report: `{report.image_filename}`",
+        f"# pixel-guard Analysis Report: {_md_code_span(report.image_filename)}",
         "",
         f"**Scan Status:** {report.scan_status}  ",
         f"**Analyzed Formats/Channels:** {channels_str}  ",
@@ -34,7 +50,7 @@ def format_markdown_report(report: ScanReport) -> str:
     else:
         for vis in report.section_1_visible_text:
             prefix = f"[Page {vis.frame_index + 1}] " if is_multipage_doc else ""
-            lines.append(f"> {prefix}{vis.text}")
+            lines.append(f"> {prefix}{_single_line(vis.text)}")
 
     lines.extend([
         "",
@@ -54,11 +70,11 @@ def format_markdown_report(report: ScanReport) -> str:
             lines.append(
                 f"### Item {item.item_id}: [RISK LEVEL: {item.risk_level}] - {item.category_label}"
             )
-            lines.append(f"- **Text:** `{item.text}`")
+            lines.append(f"- **Text:** {_md_code_span(item.text)}")
             if item.decoded_payloads:
                 for dec in item.decoded_payloads:
-                    lines.append(f"- **Decoded Payload:** `{dec}`")
-            lines.append(f"- **Detection Method:** {item.detection_method}")
+                    lines.append(f"- **Decoded Payload:** {_md_code_span(dec)}")
+            lines.append(f"- **Detection Method:** {_single_line(item.detection_method)}")
             if is_multipage_doc and item.bbox is not None:
                 lines.append(f"- **Page:** Page {item.frame_index + 1}")
             elif item.frame_index > 0:

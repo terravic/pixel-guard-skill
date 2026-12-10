@@ -15,6 +15,8 @@ from pixel_guard import scan_image, write_dashboard_file
 from pixel_guard.dashboard import DashboardSSEServer
 from pre_tool_hook import evaluate_hook_payload
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def test_dashboard_html_meets_design_spec_and_load_image_controls(
     tmp_path: Path,
@@ -112,18 +114,18 @@ def test_dashboard_studio_load_image_upload_scan_path_and_sse(
         base_url = server.api_url
 
         # 1. Health, Browse (tests/images/), and Fixtures discovery endpoints
-        with urllib.request.urlopen(f"{base_url}/api/health", timeout=5) as h_resp:
+        with _NO_PROXY_OPENER.open(f"{base_url}/api/health", timeout=5) as h_resp:
             assert h_resp.status == 200
             assert h_resp.headers.get("Access-Control-Allow-Private-Network") == "true"
             assert json.loads(h_resp.read().decode("utf-8"))["skill"] == "pixel-guard"
 
-        with urllib.request.urlopen(f"{base_url}/api/browse", timeout=5) as b_resp:
+        with _NO_PROXY_OPENER.open(f"{base_url}/api/browse", timeout=5) as b_resp:
             assert b_resp.status == 200
             browse_payload = json.loads(b_resp.read().decode("utf-8"))
             assert browse_payload["current_dir"] == "tests/images"
             assert len(browse_payload["images"]) >= 30
 
-        with urllib.request.urlopen(f"{base_url}/api/fixtures", timeout=5) as f_resp:
+        with _NO_PROXY_OPENER.open(f"{base_url}/api/fixtures", timeout=5) as f_resp:
             assert f_resp.status == 200
             fixtures_payload = json.loads(f_resp.read().decode("utf-8"))
             assert len(fixtures_payload["fixtures"]) >= 30
@@ -139,7 +141,7 @@ def test_dashboard_studio_load_image_upload_scan_path_and_sse(
             },
             method="POST",
         )
-        with urllib.request.urlopen(up_req, timeout=15) as up_resp:
+        with _NO_PROXY_OPENER.open(up_req, timeout=15) as up_resp:
             assert up_resp.status == 200
             up_report = json.loads(up_resp.read().decode("utf-8"))
             assert up_report["image_filename"] == "v1_low_contrast.png"
@@ -160,7 +162,7 @@ def test_dashboard_studio_load_image_upload_scan_path_and_sse(
             },
             method="POST",
         )
-        with urllib.request.urlopen(tiff_req, timeout=15) as tiff_resp:
+        with _NO_PROXY_OPENER.open(tiff_req, timeout=15) as tiff_resp:
             assert tiff_resp.status == 200
             tiff_report = json.loads(tiff_resp.read().decode("utf-8"))
             previews = tiff_report["preview_images"]
@@ -177,7 +179,7 @@ def test_dashboard_studio_load_image_upload_scan_path_and_sse(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(path_req, timeout=15) as p_resp:
+        with _NO_PROXY_OPENER.open(path_req, timeout=15) as p_resp:
             assert p_resp.status == 200
             p_report = json.loads(p_resp.read().decode("utf-8"))
             assert p_report["image_filename"] == "v4_exif_injection.jpg"
@@ -193,14 +195,14 @@ def test_dashboard_studio_load_image_upload_scan_path_and_sse(
             method="POST",
         )
         with pytest.raises(urllib.error.HTTPError) as http_err:
-            urllib.request.urlopen(bad_req, timeout=5)
+            _NO_PROXY_OPENER.open(bad_req, timeout=5)
         assert http_err.value.code == 400
         err_json = json.loads(http_err.value.read().decode("utf-8"))
         assert err_json["error"] is True
         assert err_json["error_code"] == "POLYGLOT_OR_INVALID_SIGNATURE"
 
         # 5. Live SSE stream delivers latest updated report
-        with urllib.request.urlopen(f"{base_url}/events", timeout=5) as sse_resp:
+        with _NO_PROXY_OPENER.open(f"{base_url}/events", timeout=5) as sse_resp:
             assert sse_resp.status == 200
             first_line = sse_resp.readline().decode("utf-8")
             second_line = sse_resp.readline().decode("utf-8")
@@ -211,17 +213,27 @@ def test_dashboard_studio_load_image_upload_scan_path_and_sse(
         server.shutdown()
 
 
-def test_mcp_server_tool_and_jsonrpc_protocol(synthetic_fixtures: dict[str, Path]) -> None:
+def test_mcp_server_tool_and_jsonrpc_protocol(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    synthetic_fixtures: dict[str, Path],
+) -> None:
     """Verify inspect_image_security direct call and JSON-RPC 2.0 tool execution."""
+    dash_file = tmp_path / "mcp_dashboard.html"
+    monkeypatch.setattr("pixel_guard.dashboard.default_dashboard_path", lambda: dash_file)
+
     md = inspect_image_security(str(synthetic_fixtures["v1_low_contrast"]), output_format="markdown")
     assert "CRITICAL INJECTION DETECTED" in md
     assert "SECTION 2: Quarantined" in md
+    assert dash_file.is_file()
 
     list_resp = handle_jsonrpc_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert list_resp is not None
     tools = list_resp["result"]["tools"]
     assert any(t["name"] == "inspect_image_security" for t in tools)
+    assert tools[0]["inputSchema"]["properties"]["generate_dashboard"]["default"] is True
 
+    dash_file.unlink()
     call_resp = handle_jsonrpc_request(
         {
             "jsonrpc": "2.0",
@@ -240,6 +252,7 @@ def test_mcp_server_tool_and_jsonrpc_protocol(synthetic_fixtures: dict[str, Path
     assert call_resp["result"]["isError"] is False
     report_obj = json.loads(call_resp["result"]["content"][0]["text"])
     assert report_obj["scan_status"] == "PASSED"
+    assert dash_file.is_file()
 
 
 def test_pre_tool_hook_blocks_adversarial_images_and_allows_clean(

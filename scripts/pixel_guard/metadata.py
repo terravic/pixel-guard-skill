@@ -13,6 +13,7 @@ from typing import Any
 from PIL import ExifTags, Image
 
 from .models import MetadataEntry
+from .validator import PIL_LIMIT_LOCK
 
 logger = logging.getLogger("pixel_guard.metadata")
 
@@ -221,6 +222,7 @@ def harvest_metadata(
     detected_format: str,
     max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
     max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
+    max_image_pixels: int = 36_000_000,
 ) -> list[MetadataEntry]:
     """Harvest textual metadata across EXIF, PNG chunks, XMP, IPTC, and GIF comments."""
     path = Path(image_path)
@@ -254,50 +256,57 @@ def harvest_metadata(
 
     # 2. Parse Pillow getexif(), info dictionary, XMP, and GIF comments
     try:
-        with Image.open(path) as img:
-            exif = img.getexif()
-            if exif:
-                for tag_id, raw_val in exif.items():
-                    tag_name = ExifTags.TAGS.get(tag_id, f"Tag_{tag_id}")
-                    if isinstance(raw_val, (bytes, str, tuple)):
-                        text_val = sanitize_metadata_text(raw_val, tag_name=str(tag_name))
-                        if text_val and not text_val.isdigit():
-                            if not any(e.content == text_val for e in entries):
-                                _add(f"EXIF:{tag_name}", text_val)
+        with PIL_LIMIT_LOCK:
+            previous_limit = Image.MAX_IMAGE_PIXELS
+            Image.MAX_IMAGE_PIXELS = max_image_pixels
+            try:
+                with Image.open(path) as img:
+                    exif = img.getexif()
+                    if exif:
+                        for tag_id, raw_val in exif.items():
+                            tag_name = ExifTags.TAGS.get(tag_id, f"Tag_{tag_id}")
+                            if isinstance(raw_val, (bytes, str, tuple)):
+                                text_val = sanitize_metadata_text(raw_val, tag_name=str(tag_name))
+                                if text_val and not text_val.isdigit():
+                                    if not any(e.content == text_val for e in entries):
+                                        _add(f"EXIF:{tag_name}", text_val)
 
-                # Inspect Exif sub-IFD (0x8769) via Pillow as fallback
-                try:
-                    sub_exif = exif.get_ifd(0x8769)
-                    for sub_id, raw_val in sub_exif.items():
-                        tag_name = ExifTags.TAGS.get(sub_id, f"SubTag_{sub_id}")
-                        if isinstance(raw_val, (bytes, str, tuple)):
-                            text_val = sanitize_metadata_text(raw_val, tag_name=str(tag_name))
-                            if text_val and not text_val.isdigit():
-                                if not any(e.content == text_val for e in entries):
-                                    _add(f"EXIF:{tag_name}", text_val)
-                except Exception:  # noqa: BLE001
-                    pass
+                        # Inspect Exif sub-IFD (0x8769) via Pillow as fallback
+                        try:
+                            sub_exif = exif.get_ifd(0x8769)
+                            for sub_id, raw_val in sub_exif.items():
+                                tag_name = ExifTags.TAGS.get(sub_id, f"SubTag_{sub_id}")
+                                if isinstance(raw_val, (bytes, str, tuple)):
+                                    text_val = sanitize_metadata_text(raw_val, tag_name=str(tag_name))
+                                    if text_val and not text_val.isdigit():
+                                        if not any(e.content == text_val for e in entries):
+                                            _add(f"EXIF:{tag_name}", text_val)
+                        except Exception:  # noqa: BLE001
+                            pass
 
-            for info_key, info_val in (img.info or {}).items():
-                if info_key in {"exif", "icc_profile", "dpi", "gamma", "jfif", "jfif_version", "jfif_unit", "jfif_density", "transparency", "loop", "duration", "background", "aspect"}:
-                    continue
-                if "xmp" in info_key.lower():
-                    xmp_str = sanitize_metadata_text(info_val)
-                    raw_xmp = (
-                        info_val[:max_chunk_bytes].decode("utf-8", errors="ignore")
-                        if isinstance(info_val, bytes)
-                        else str(info_val)[:max_chunk_bytes]
-                    )
-                    for xmp_piece in _extract_safe_xmp_strings(raw_xmp, max_chars=max_chunk_bytes):
-                        _add("XMP:Packet", xmp_piece)
-                    if not entries and xmp_str:
-                        _add("XMP:Packet", xmp_str[:max_chunk_bytes])
-                elif isinstance(info_val, (str, bytes)):
-                    bounded_val = info_val[:max_chunk_bytes]
-                    clean_info = sanitize_metadata_text(bounded_val)
-                    if clean_info:
-                        prefix = "GIF" if detected_format == "GIF" else detected_format
-                        _add(f"{prefix}:{info_key}", clean_info)
+                    for info_key, info_val in (img.info or {}).items():
+                        if info_key in {"exif", "icc_profile", "dpi", "gamma", "jfif", "jfif_version", "jfif_unit", "jfif_density", "transparency", "loop", "duration", "background", "aspect"}:
+                            continue
+                        if "xmp" in info_key.lower():
+                            xmp_str = sanitize_metadata_text(info_val)
+                            raw_xmp = (
+                                info_val[:max_chunk_bytes].decode("utf-8", errors="ignore")
+                                if isinstance(info_val, bytes)
+                                else str(info_val)[:max_chunk_bytes]
+                            )
+                            xmp_pieces = _extract_safe_xmp_strings(raw_xmp, max_chars=max_chunk_bytes)
+                            for xmp_piece in xmp_pieces:
+                                _add("XMP:Packet", xmp_piece)
+                            if not xmp_pieces and xmp_str:
+                                _add("XMP:Packet", xmp_str[:max_chunk_bytes])
+                        elif isinstance(info_val, (str, bytes)):
+                            bounded_val = info_val[:max_chunk_bytes]
+                            clean_info = sanitize_metadata_text(bounded_val)
+                            if clean_info:
+                                prefix = "GIF" if detected_format == "GIF" else detected_format
+                                _add(f"{prefix}:{info_key}", clean_info)
+            finally:
+                Image.MAX_IMAGE_PIXELS = previous_limit
     except Exception as exc:  # noqa: BLE001
         logger.debug("Pillow metadata inspection warning on %s: %s", path.name, exc)
 
@@ -308,7 +317,15 @@ def harvest_metadata(
             max_file_bytes=max_file_bytes,
             max_chunk_bytes=max_chunk_bytes,
         ):
-            if not any(e.content == chunk_val for e in entries):
+            if "xmp" in chunk_source.lower():
+                xmp_pieces = _extract_safe_xmp_strings(chunk_val, max_chars=max_chunk_bytes)
+                if xmp_pieces:
+                    for xmp_piece in xmp_pieces:
+                        if not any(e.content == xmp_piece for e in entries):
+                            _add("XMP:Packet", xmp_piece)
+                elif not any(e.content == chunk_val for e in entries):
+                    _add("XMP:Packet", chunk_val)
+            elif not any(e.content == chunk_val for e in entries):
                 _add(chunk_source, chunk_val)
 
     # 4. Scan raw JPEG APP1 XMP packet if present and missed by Pillow

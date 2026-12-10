@@ -85,6 +85,7 @@ def scan_image(image_path: str | Path, config: ScanConfig | None = None) -> Scan
         validated.detected_format,
         max_file_bytes=active_config.max_file_bytes,
         max_chunk_bytes=active_config.max_metadata_chunk_bytes,
+        max_image_pixels=active_config.max_image_pixels,
     )
 
     # Stage 2: Multi-Frame Decomposition & Deterministic Vision Passes
@@ -199,7 +200,7 @@ def scan_image(image_path: str | Path, config: ScanConfig | None = None) -> Scan
             for t_flag in threat.security_flags:
                 if t_flag not in meta_flags:
                     meta_flags.append(t_flag)
-            risk_level = "CRITICAL" if threat.severity == "CRITICAL" else ("HIGH" if threat.severity != "CLEAN" else "MEDIUM")
+            risk_level = _resolve_quarantine_risk((), threat.severity, is_metadata=True)
             quarantined_items.append(
                 QuarantinedItem(
                     item_id=next_item_id,

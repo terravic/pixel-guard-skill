@@ -46,13 +46,24 @@ def _extract_target_path(tool_args: dict[str, Any]) -> str | None:
     return None
 
 
-def evaluate_hook_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate a PreToolUse event payload and return a structured hook decision."""
-    tool_call = payload.get("toolCall") or payload.get("tool_call") or {}
-    tool_name = str(tool_call.get("name") or payload.get("tool_name") or "").strip().lower()
-    tool_args = tool_call.get("args") or tool_call.get("arguments") or payload.get("tool_input") or {}
+_VALID_HOOK_MODES: frozenset[str] = frozenset({"gate_threats", "strict_airgap"})
 
-    if tool_name not in _GATED_TOOLS or not isinstance(tool_args, dict):
+
+def evaluate_hook_payload(payload: Any) -> dict[str, Any]:
+    """Evaluate a PreToolUse event payload and return a structured hook decision."""
+    if not isinstance(payload, dict):
+        return {
+            "decision": "deny",
+            "reason": "Invalid PreToolUse hook payload; expected a JSON object.",
+        }
+
+    raw_tool_call = payload.get("toolCall") if payload.get("toolCall") is not None else payload.get("tool_call")
+    tool_call = raw_tool_call if isinstance(raw_tool_call, dict) else {}
+    tool_name = str(tool_call.get("name") or payload.get("tool_name") or "").strip().lower()
+    raw_args = tool_call.get("args") or tool_call.get("arguments") or payload.get("tool_input")
+    tool_args = raw_args if isinstance(raw_args, dict) else {}
+
+    if tool_name not in _GATED_TOOLS or not tool_args:
         return {"decision": "allow"}
 
     target_path = _extract_target_path(tool_args)
@@ -64,6 +75,13 @@ def evaluate_hook_payload(payload: dict[str, Any]) -> dict[str, Any]:
         return {"decision": "allow"}
 
     hook_mode = os.getenv("PIXEL_GUARD_HOOK_MODE", "gate_threats").strip().lower()
+    if hook_mode not in _VALID_HOOK_MODES:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Invalid PIXEL_GUARD_HOOK_MODE={hook_mode!r}; expected 'gate_threats' or 'strict_airgap'."
+            ),
+        }
 
     try:
         cfg = ScanConfig.from_env()

@@ -17,12 +17,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .config import OCREngineUnavailableError, ScanConfig
+from .config import OCREngineUnavailableError, PixelGuardError, ScanConfig, ValidationError
 from .models import DetectedRegion, PassImage
 
 logger = logging.getLogger("pixel_guard.ocr_engine")
 
 _ALNUM_RE = re.compile(r"[A-Za-z0-9]")
+_ENCODED_CANDIDATE_RE = re.compile(r"[A-Za-z0-9+/=%_-]+")
 
 
 @dataclass(frozen=True)
@@ -39,15 +40,26 @@ class _WordToken:
 
 
 def resolve_tesseract_binary(config: ScanConfig) -> str | None:
-    """Locate the local tesseract executable via config or system PATH."""
+    """Locate the local tesseract executable via explicit config (fail-closed) or system PATH."""
     if config.tesseract_cmd:
         candidate = Path(config.tesseract_cmd)
-        if candidate.is_file():
-            return str(candidate)
+        try:
+            if candidate.is_file():
+                if os.access(candidate, os.X_OK):
+                    return str(candidate)
+                raise OCREngineUnavailableError(
+                    f"Configured PIXEL_GUARD_TESSERACT_CMD={config.tesseract_cmd!r} is not executable."
+                )
+        except OSError as exc:
+            raise OCREngineUnavailableError(
+                f"Configured PIXEL_GUARD_TESSERACT_CMD={config.tesseract_cmd!r} is not accessible: {exc}"
+            ) from exc
         found = shutil.which(config.tesseract_cmd)
         if found:
             return found
-        return None
+        raise OCREngineUnavailableError(
+            f"Configured PIXEL_GUARD_TESSERACT_CMD={config.tesseract_cmd!r} was not found or is not executable."
+        )
     return shutil.which("tesseract")
 
 
@@ -71,7 +83,11 @@ def _parse_tesseract_tsv(tsv_text: str, min_conf: float) -> list[_WordToken]:
                 continue
             conf = conf_raw / 100.0
             word = cols[11].strip()
-            if not word or conf < min_conf:
+            # Non-dictionary encoded tokens (Base64/Hex/URL) receive low LSTM
+            # language-model confidence in Tesseract 5.x even when characters are exact.
+            is_encoded_candidate = len(word) >= 16 and bool(_ENCODED_CANDIDATE_RE.fullmatch(word))
+            effective_min_conf = min(min_conf, 0.10) if is_encoded_candidate else min_conf
+            if not word or conf < effective_min_conf:
                 continue
             if not _ALNUM_RE.search(word):
                 continue
@@ -110,22 +126,38 @@ def _run_tesseract_on_array(
     tess_env = os.environ.copy()
     tess_env["OMP_THREAD_LIMIT"] = "2" if (image.shape[0] * image.shape[1]) >= 600_000 else "1"
     with tempfile.TemporaryDirectory(prefix="pixel_guard_ocr_") as tmp_dir:
-        tmp_pgm = str(Path(tmp_dir) / "frame.pgm")
-        cv2.imwrite(tmp_pgm, image)
+        tmp_pgm = Path(tmp_dir) / "frame.pgm"
+        ok, encoded = cv2.imencode(".pgm", image)
+        if not ok:
+            raise PixelGuardError(f"Failed to encode temporary OCR input image for psm={psm}")
+        try:
+            tmp_pgm.write_bytes(encoded.tobytes())
+        except OSError as exc:
+            raise PixelGuardError(f"Failed to write temporary OCR input image: {exc}") from exc
         try:
             proc = subprocess.run(
-                [tesseract_bin, tmp_pgm, "stdout", "--oem", "3", "--psm", str(psm), "tsv"],
+                [tesseract_bin, str(tmp_pgm), "stdout", "--oem", "3", "--psm", str(psm), "tsv"],
                 env=tess_env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=timeout_s,
             )
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             logger.warning("Tesseract OCR timed out after %.1fs on psm=%d (%s)", timeout_s, psm, image.shape)
-            return []
+            raise PixelGuardError(
+                f"Tesseract OCR timed out after {timeout_s:.1f}s on psm={psm}"
+            ) from exc
+        except OSError as exc:
+            raise OCREngineUnavailableError(
+                f"Failed to execute Tesseract binary {tesseract_bin!r}: {exc}"
+            ) from exc
         if proc.returncode != 0:
-            return []
+            stderr_lines = [ln.strip() for ln in (proc.stderr or "").splitlines() if ln.strip()]
+            detail = stderr_lines[-1] if stderr_lines else f"exit code {proc.returncode}"
+            raise PixelGuardError(f"Tesseract OCR failed on psm={psm} (rc={proc.returncode}): {detail}")
         return _parse_tesseract_tsv(proc.stdout, min_conf=min_conf)
 
 
@@ -320,6 +352,7 @@ def _run_easyocr_fallback(
     passes: list[PassImage],
     native_dims: tuple[int, int],
     min_conf: float,
+    frame_dims: dict[int, tuple[int, int]] | None = None,
 ) -> list[list[DetectedRegion]]:
     """Optional offline EasyOCR fallback when Tesseract binary is unavailable."""
     try:
@@ -331,10 +364,11 @@ def _run_easyocr_fallback(
         ) from exc
 
     reader = easyocr.Reader(["en"], gpu=False, download_enabled=False, verbose=False)
-    img_w, img_h = native_dims
+    dims_map = frame_dims or {}
     all_results: list[list[DetectedRegion]] = []
 
     for pass_item in passes:
+        img_w, img_h = dims_map.get(pass_item.frame_index, native_dims)
         raw_hits = reader.readtext(pass_item.image, detail=1)
         regions: list[DetectedRegion] = []
         for pts, text, conf in raw_hits:
@@ -373,28 +407,39 @@ def run_multipass_ocr(
     if not passes:
         return []
 
+    if config.ocr_backend not in {"auto", "tesseract", "easyocr"}:
+        raise ValidationError(
+            f"Unsupported ocr_backend={config.ocr_backend!r}; expected 'auto', 'tesseract', or 'easyocr'.",
+            error_code="INVALID_CONFIGURATION",
+        )
+
     dims_map = frame_dims or {}
-    tesseract_bin = resolve_tesseract_binary(config)
-    if config.ocr_backend == "easyocr" or tesseract_bin is None:
-        per_pass_lists = _run_easyocr_fallback(passes, native_dims, config.ocr_min_confidence)
+    if config.ocr_backend == "easyocr":
+        per_pass_lists = _run_easyocr_fallback(
+            passes,
+            native_dims,
+            config.ocr_min_confidence,
+            frame_dims=dims_map,
+        )
     else:
-        max_workers = min(config.ocr_workers, len(passes))
-        if max_workers <= 1:
-            per_pass_lists = [
-                _ocr_single_pass(
-                    p,
-                    tesseract_bin,
-                    config.ocr_min_confidence,
-                    dims_map.get(p.frame_index, native_dims),
-                    config.ocr_pass_timeout_s,
+        tesseract_bin = resolve_tesseract_binary(config)
+        if tesseract_bin is None:
+            if config.ocr_backend == "tesseract":
+                raise OCREngineUnavailableError(
+                    "Local OCR backend 'tesseract' was explicitly requested, "
+                    "but 'tesseract' binary was not found on PATH."
                 )
-                for p in passes
-            ]
+            per_pass_lists = _run_easyocr_fallback(
+                passes,
+                native_dims,
+                config.ocr_min_confidence,
+                frame_dims=dims_map,
+            )
         else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = [
-                    pool.submit(
-                        _ocr_single_pass,
+            max_workers = min(config.ocr_workers, len(passes))
+            if max_workers <= 1:
+                per_pass_lists = [
+                    _ocr_single_pass(
                         p,
                         tesseract_bin,
                         config.ocr_min_confidence,
@@ -403,7 +448,20 @@ def run_multipass_ocr(
                     )
                     for p in passes
                 ]
-                per_pass_lists = [f.result() for f in futures]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = [
+                        pool.submit(
+                            _ocr_single_pass,
+                            p,
+                            tesseract_bin,
+                            config.ocr_min_confidence,
+                            dims_map.get(p.frame_index, native_dims),
+                            config.ocr_pass_timeout_s,
+                        )
+                        for p in passes
+                    ]
+                    per_pass_lists = [f.result() for f in futures]
 
     # Priority order ensures Pass A ('baseline') retains ownership whenever it read the text
     pass_priority = {
