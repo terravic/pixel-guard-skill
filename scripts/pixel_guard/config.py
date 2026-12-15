@@ -26,19 +26,36 @@ class OCREngineUnavailableError(PixelGuardError):
     """Raised when no local OCR backend is available on the host system."""
 
 
+SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = frozenset({
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".bmp",
+    ".gif",
+    ".tif",
+    ".tiff",
+    ".pbm",
+    ".pgm",
+    ".ppm",
+})
+
+_MODULE_PROJECT_ROOT: Path | None = None
+_CANDIDATE_ROOT = Path(__file__).resolve().parent.parent.parent
+if (_CANDIDATE_ROOT / "assets" / "report_schema.json").is_file() or (_CANDIDATE_ROOT / "SKILL.md").is_file():
+    _MODULE_PROJECT_ROOT = _CANDIDATE_ROOT
+
+
 def get_project_root() -> Path:
     """Resolve the skill root directory relative to this module, falling back to cwd for wheel installs."""
-    candidate = Path(__file__).resolve().parent.parent.parent
-    if (candidate / "assets" / "report_schema.json").is_file() or (candidate / "SKILL.md").is_file():
-        return candidate
+    if _MODULE_PROJECT_ROOT is not None:
+        return _MODULE_PROJECT_ROOT
     return Path.cwd().resolve()
 
 
 def to_project_relative_path(target: str | Path) -> str:
     """Convert a filesystem path into a POSIX relative path from the project root when possible."""
     raw_str = str(target).strip()
-    if raw_str.startswith("["):
-        return raw_str
     p = Path(raw_str)
     if not p.is_absolute():
         return p.as_posix()
@@ -88,7 +105,7 @@ def _env_int(name: str, default: int) -> int:
 
 _VALID_OCR_BACKENDS: frozenset[str] = frozenset({"auto", "tesseract", "easyocr"})
 
-_JSON_CONFIG_BOUNDS: dict[str, tuple[type | tuple[type, ...], float, float]] = {
+_NUMERIC_FIELD_BOUNDS: dict[str, tuple[type | tuple[type, ...], float, float]] = {
     "wcag_contrast_threshold": ((int, float), 1.0, 21.0),
     "ciede2000_delta_e_threshold": ((int, float), 0.0, 200.0),
     "alpha_opacity_threshold": ((int, float), 0.0, 1.0),
@@ -106,10 +123,28 @@ _JSON_CONFIG_BOUNDS: dict[str, tuple[type | tuple[type, ...], float, float]] = {
     "max_metadata_chunk_bytes": (int, 1024, 16 * 1024 * 1024),
 }
 
+_ENV_NUMERIC_FIELDS: dict[str, str] = {
+    "wcag_contrast_threshold": "PIXEL_GUARD_WCAG_MIN",
+    "ciede2000_delta_e_threshold": "PIXEL_GUARD_DELTA_E_MIN",
+    "alpha_opacity_threshold": "PIXEL_GUARD_ALPHA_MIN",
+    "micro_text_height_px": "PIXEL_GUARD_MIN_HEIGHT_PX",
+    "entropy_threshold": "PIXEL_GUARD_ENTROPY_MAX",
+    "entropy_min_length": "PIXEL_GUARD_ENTROPY_MIN_LEN",
+    "max_image_pixels": "PIXEL_GUARD_MAX_PIXELS",
+    "max_frames": "PIXEL_GUARD_MAX_FRAMES",
+    "max_ocr_dimension": "PIXEL_GUARD_MAX_OCR_DIM",
+    "frame_diff_threshold": "PIXEL_GUARD_FRAME_DIFF_MIN",
+    "ocr_workers": "PIXEL_GUARD_OCR_WORKERS",
+    "ocr_min_confidence": "PIXEL_GUARD_OCR_MIN_CONF",
+    "ocr_pass_timeout_s": "PIXEL_GUARD_OCR_TIMEOUT_S",
+    "max_file_bytes": "PIXEL_GUARD_MAX_FILE_BYTES",
+    "max_metadata_chunk_bytes": "PIXEL_GUARD_MAX_METADATA_BYTES",
+}
+
 
 def _validate_numeric_field(key: str, raw_val: Any, *, error_code: str) -> int | float:
     """Validate a single numeric config value against type, finiteness, and range bounds."""
-    expected_type, min_val, max_val = _JSON_CONFIG_BOUNDS[key]
+    expected_type, min_val, max_val = _NUMERIC_FIELD_BOUNDS[key]
     if isinstance(raw_val, bool) or not isinstance(raw_val, expected_type):
         raise ValidationError(
             f"Configuration field '{key}' has invalid type {type(raw_val).__name__}",
@@ -125,7 +160,7 @@ def _validate_numeric_field(key: str, raw_val: Any, *, error_code: str) -> int |
 
 def _validate_json_config_overrides(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Validate JSON config overrides against strict field allowlist, types, and numeric bounds."""
-    unknown_keys = sorted(set(payload.keys()) - set(_JSON_CONFIG_BOUNDS.keys()))
+    unknown_keys = sorted(set(payload.keys()) - set(_NUMERIC_FIELD_BOUNDS.keys()))
     if unknown_keys:
         raise ValidationError(
             f"Configuration JSON contains unsupported or disallowed keys: {', '.join(unknown_keys)}",
@@ -163,7 +198,7 @@ class ScanConfig:
     ocr_backend: str = "auto"
 
     def __post_init__(self) -> None:
-        for field_name in _JSON_CONFIG_BOUNDS:
+        for field_name in _NUMERIC_FIELD_BOUNDS:
             val = getattr(self, field_name)
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
                 raise ValidationError(
@@ -179,28 +214,13 @@ class ScanConfig:
     @classmethod
     def from_env(cls) -> ScanConfig:
         """Instantiate configuration populated from PIXEL_GUARD_* environment variables."""
-        tess_cmd = os.getenv("PIXEL_GUARD_TESSERACT_CMD")
-        raw_numeric: dict[str, int | float] = {
-            "wcag_contrast_threshold": _env_float("PIXEL_GUARD_WCAG_MIN", 3.0),
-            "ciede2000_delta_e_threshold": _env_float("PIXEL_GUARD_DELTA_E_MIN", 15.0),
-            "alpha_opacity_threshold": _env_float("PIXEL_GUARD_ALPHA_MIN", 0.30),
-            "micro_text_height_px": _env_int("PIXEL_GUARD_MIN_HEIGHT_PX", 8),
-            "entropy_threshold": _env_float("PIXEL_GUARD_ENTROPY_MAX", 4.7),
-            "entropy_min_length": _env_int("PIXEL_GUARD_ENTROPY_MIN_LEN", 24),
-            "max_image_pixels": _env_int("PIXEL_GUARD_MAX_PIXELS", 36_000_000),
-            "max_frames": _env_int("PIXEL_GUARD_MAX_FRAMES", 24),
-            "max_ocr_dimension": _env_int("PIXEL_GUARD_MAX_OCR_DIM", 1600),
-            "frame_diff_threshold": _env_float("PIXEL_GUARD_FRAME_DIFF_MIN", 1.0),
-            "ocr_workers": _env_int("PIXEL_GUARD_OCR_WORKERS", 4),
-            "ocr_min_confidence": _env_float("PIXEL_GUARD_OCR_MIN_CONF", 0.32),
-            "ocr_pass_timeout_s": _env_float("PIXEL_GUARD_OCR_TIMEOUT_S", 10.0),
-            "max_file_bytes": _env_int("PIXEL_GUARD_MAX_FILE_BYTES", 50 * 1024 * 1024),
-            "max_metadata_chunk_bytes": _env_int("PIXEL_GUARD_MAX_METADATA_BYTES", 1 * 1024 * 1024),
-        }
-        validated: dict[str, Any] = {
-            key: _validate_numeric_field(key, val, error_code="INVALID_CONFIGURATION")
-            for key, val in raw_numeric.items()
-        }
+        validated: dict[str, Any] = {}
+        for key, env_name in _ENV_NUMERIC_FIELDS.items():
+            default = cls.__dataclass_fields__[key].default
+            expected_type = _NUMERIC_FIELD_BOUNDS[key][0]
+            raw_val = _env_int(env_name, default) if expected_type is int else _env_float(env_name, default)
+            validated[key] = _validate_numeric_field(key, raw_val, error_code="INVALID_CONFIGURATION")
+
         ocr_backend = os.getenv("PIXEL_GUARD_OCR_BACKEND", "auto").strip().lower()
         if ocr_backend not in _VALID_OCR_BACKENDS:
             raise ValidationError(
@@ -209,7 +229,7 @@ class ScanConfig:
             )
         return cls(
             **validated,
-            tesseract_cmd=tess_cmd.strip() if tess_cmd and tess_cmd.strip() else None,
+            tesseract_cmd=(os.getenv("PIXEL_GUARD_TESSERACT_CMD") or "").strip() or None,
             ocr_backend=ocr_backend,
         )
 
@@ -222,16 +242,10 @@ class ScanConfig:
         for key, raw_val in overrides.items():
             if key not in valid_fields or raw_val is None:
                 continue
-            if key in _JSON_CONFIG_BOUNDS:
+            if key in _NUMERIC_FIELD_BOUNDS:
                 filtered[key] = _validate_numeric_field(key, raw_val, error_code="INVALID_CONFIGURATION")
             elif key == "ocr_backend":
-                backend = str(raw_val).strip().lower()
-                if backend not in _VALID_OCR_BACKENDS:
-                    raise ValidationError(
-                        f"Unsupported ocr_backend={raw_val!r}; expected one of {sorted(_VALID_OCR_BACKENDS)}",
-                        error_code="INVALID_CONFIGURATION",
-                    )
-                filtered[key] = backend
+                filtered[key] = str(raw_val).strip().lower()
             else:
                 filtered[key] = raw_val
         return replace(self, **filtered)

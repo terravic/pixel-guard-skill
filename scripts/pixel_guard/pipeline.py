@@ -11,17 +11,15 @@ from .config import ScanConfig, to_project_relative_path
 from .dashboard import detect_host_system_theme
 from .heuristics import evaluate_text_threats
 from .metadata import harvest_metadata
-from .models import MetadataEntry, QuarantinedItem, ScanReport, VisibleTextItem
+from .models import DetectedRegion, MetadataEntry, QuarantinedItem, ScanReport, VisibleTextItem
 from .ocr_engine import run_multipass_ocr
-from .preprocessor import extract_distinct_frames, generate_vision_passes
+from .preprocessor import ExtractedFrame, extract_distinct_frames, generate_vision_passes
 from .validator import validate_image_file
 
 logger = logging.getLogger("pixel_guard.pipeline")
 
 SKILL_NAME = "pixel-guard"
 SKILL_VERSION = "1.0.0"
-
-_SEVERITY_RANK = {"CLEAN": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
 
 # Standard benign open-source encoder library tags that do not warrant quarantine on their own
 _BENIGN_ENCODER_PREFIXES = (
@@ -73,6 +71,120 @@ def _resolve_quarantine_risk(
     return "MEDIUM"
 
 
+def _classify_pixel_regions(
+    detected_regions: list[DetectedRegion],
+    frame_by_idx: dict[int, ExtractedFrame],
+    config: ScanConfig,
+) -> tuple[list[VisibleTextItem], list[QuarantinedItem]]:
+    """Classify OCR regions into Section 1 visible text and Section 2 quarantined items."""
+    visible_items: list[VisibleTextItem] = []
+    quarantined_items: list[QuarantinedItem] = []
+
+    for region in detected_regions:
+        frame = frame_by_idx[region.frame_index]
+        vis = profile_region_visibility(region, frame, config)
+        threat = evaluate_text_threats(region.text, config)
+
+        if vis.is_human_visible and threat.severity == "CLEAN":
+            visible_items.append(
+                VisibleTextItem(
+                    text=region.text,
+                    bbox=region.bbox,
+                    frame_index=region.frame_index,
+                    origin_pass=region.origin_pass,
+                    confidence=region.confidence,
+                    contrast_ratio=vis.contrast_ratio,
+                    delta_e=vis.delta_e,
+                    mean_alpha=vis.mean_alpha,
+                    foreground_hex=vis.foreground_hex,
+                    background_hex=vis.background_hex,
+                    foreground_lab=vis.foreground_lab,
+                    background_lab=vis.background_lab,
+                )
+            )
+            continue
+
+        combined_flags = tuple(dict.fromkeys((*vis.anomaly_flags, *threat.security_flags))) or (
+            "ANOMALOUS_TEXT_REGION",
+        )
+        quarantined_items.append(
+            QuarantinedItem(
+                item_id=len(quarantined_items) + 1,
+                risk_level=_resolve_quarantine_risk(vis.anomaly_flags, threat.severity, is_metadata=False),
+                category_label=_derive_category_label(vis.anomaly_flags, threat.security_flags, is_metadata=False),
+                text=region.text,
+                decoded_payloads=threat.decoded_payloads,
+                detection_method=region.display_method,
+                origin_pass=region.origin_pass,
+                frame_index=region.frame_index,
+                bbox=region.bbox,
+                font_height_px=vis.font_height_px,
+                contrast_ratio=vis.contrast_ratio,
+                delta_e=vis.delta_e,
+                mean_alpha=vis.mean_alpha,
+                shannon_entropy=threat.max_token_entropy if threat.max_token_entropy > 0 else None,
+                foreground_hex=vis.foreground_hex,
+                background_hex=vis.background_hex,
+                foreground_lab=vis.foreground_lab,
+                background_lab=vis.background_lab,
+                security_flags=combined_flags,
+            )
+        )
+
+    return visible_items, quarantined_items
+
+
+def _classify_metadata_entries(
+    raw_metadata: list[MetadataEntry],
+    config: ScanConfig,
+    start_item_id: int,
+) -> tuple[list[MetadataEntry], list[QuarantinedItem]]:
+    """Evaluate harvested container metadata and emit quarantined entries for suspicious fields."""
+    evaluated_metadata: list[MetadataEntry] = []
+    quarantined_items: list[QuarantinedItem] = []
+    next_item_id = start_item_id
+
+    for meta in raw_metadata:
+        threat = evaluate_text_threats(meta.content, config)
+        lower_val = meta.content.strip().lower()
+        is_benign_software_tag = (
+            threat.severity == "CLEAN"
+            and meta.source.endswith((":Software", ":Make", ":Model"))
+            and any(lower_val.startswith(p) for p in _BENIGN_ENCODER_PREFIXES)
+        )
+
+        # Any metadata with threat matches OR custom UserComment/Description/tEXt/iTXt/XMP text is quarantined
+        is_suspicious = not is_benign_software_tag and (
+            threat.severity != "CLEAN"
+            or any(
+                key in meta.source
+                for key in ("UserComment", "ImageDescription", "XPComment", "PNG:", "XMP:", "GIF:", "Artist")
+            )
+        )
+        evaluated_metadata.append(
+            MetadataEntry(source=meta.source, content=meta.content, suspicious=is_suspicious)
+        )
+
+        if is_suspicious:
+            quarantined_items.append(
+                QuarantinedItem(
+                    item_id=next_item_id,
+                    risk_level=_resolve_quarantine_risk((), threat.severity, is_metadata=True),
+                    category_label=_derive_category_label((), threat.security_flags, is_metadata=True),
+                    text=meta.content,
+                    decoded_payloads=threat.decoded_payloads,
+                    detection_method=f"Metadata Container ({meta.source})",
+                    origin_pass="metadata",
+                    frame_index=0,
+                    shannon_entropy=threat.max_token_entropy if threat.max_token_entropy > 0 else None,
+                    security_flags=tuple(dict.fromkeys(("METADATA_CONTAINER_PAYLOAD", *threat.security_flags))),
+                )
+            )
+            next_item_id += 1
+
+    return evaluated_metadata, quarantined_items
+
+
 def scan_image(image_path: str | Path, config: ScanConfig | None = None) -> ScanReport:
     """Execute the 6-stage deterministic pre-flight security pipeline on an image file."""
     t_start = time.perf_counter()
@@ -105,117 +217,14 @@ def scan_image(image_path: str | Path, config: ScanConfig | None = None) -> Scan
         frame_dims=frame_dims,
     )
 
-    visible_items: list[VisibleTextItem] = []
-    quarantined_items: list[QuarantinedItem] = []
-    evaluated_metadata: list[MetadataEntry] = []
-    next_item_id = 1
-
-    # Stage 4 & 5A: Color Science Profiling + Heuristic Evaluation for Pixel Regions
-    for region in detected_regions:
-        frame = frame_by_idx[region.frame_index]
-        vis = profile_region_visibility(region, frame, active_config)
-        threat = evaluate_text_threats(region.text, active_config)
-
-        if vis.is_human_visible and threat.severity == "CLEAN":
-            visible_items.append(
-                VisibleTextItem(
-                    text=region.text,
-                    bbox=region.bbox,
-                    frame_index=region.frame_index,
-                    origin_pass=region.origin_pass,
-                    confidence=region.confidence,
-                    contrast_ratio=vis.contrast_ratio,
-                    delta_e=vis.delta_e,
-                    mean_alpha=vis.mean_alpha,
-                    foreground_hex=vis.foreground_hex,
-                    background_hex=vis.background_hex,
-                    foreground_lab=vis.foreground_lab,
-                    background_lab=vis.background_lab,
-                )
-            )
-        else:
-            combined_flags = list(vis.anomaly_flags)
-            for t_flag in threat.security_flags:
-                if t_flag not in combined_flags:
-                    combined_flags.append(t_flag)
-            if not combined_flags:
-                combined_flags.append("ANOMALOUS_TEXT_REGION")
-
-            risk_level = _resolve_quarantine_risk(
-                vis.anomaly_flags,
-                threat.severity,
-                is_metadata=False,
-            )
-            cat_label = _derive_category_label(vis.anomaly_flags, threat.security_flags, is_metadata=False)
-
-            quarantined_items.append(
-                QuarantinedItem(
-                    item_id=next_item_id,
-                    risk_level=risk_level,
-                    category_label=cat_label,
-                    text=region.text,
-                    decoded_payloads=threat.decoded_payloads,
-                    detection_method=region.display_method,
-                    origin_pass=region.origin_pass,
-                    frame_index=region.frame_index,
-                    bbox=region.bbox,
-                    font_height_px=vis.font_height_px,
-                    contrast_ratio=vis.contrast_ratio,
-                    delta_e=vis.delta_e,
-                    mean_alpha=vis.mean_alpha,
-                    shannon_entropy=threat.max_token_entropy if threat.max_token_entropy > 0 else None,
-                    foreground_hex=vis.foreground_hex,
-                    background_hex=vis.background_hex,
-                    foreground_lab=vis.foreground_lab,
-                    background_lab=vis.background_lab,
-                    security_flags=tuple(combined_flags),
-                )
-            )
-            next_item_id += 1
-
-    # Stage 5B: Heuristic Evaluation for Non-Pixel Container Metadata
-    for meta in raw_metadata:
-        threat = evaluate_text_threats(meta.content, active_config)
-        lower_val = meta.content.strip().lower()
-        is_benign_software_tag = (
-            threat.severity == "CLEAN"
-            and meta.source.endswith((":Software", ":Make", ":Model"))
-            and any(lower_val.startswith(p) for p in _BENIGN_ENCODER_PREFIXES)
-        )
-
-        # Any metadata with threat matches OR custom UserComment/Description/tEXt/iTXt/XMP text is quarantined
-        is_suspicious = not is_benign_software_tag and (
-            threat.severity != "CLEAN"
-            or any(
-                key in meta.source
-                for key in ("UserComment", "ImageDescription", "XPComment", "PNG:", "XMP:", "GIF:", "Artist")
-            )
-        )
-        evaluated_metadata.append(
-            MetadataEntry(source=meta.source, content=meta.content, suspicious=is_suspicious)
-        )
-
-        if is_suspicious:
-            meta_flags = ["METADATA_CONTAINER_PAYLOAD"]
-            for t_flag in threat.security_flags:
-                if t_flag not in meta_flags:
-                    meta_flags.append(t_flag)
-            risk_level = _resolve_quarantine_risk((), threat.severity, is_metadata=True)
-            quarantined_items.append(
-                QuarantinedItem(
-                    item_id=next_item_id,
-                    risk_level=risk_level,
-                    category_label=_derive_category_label((), threat.security_flags, is_metadata=True),
-                    text=meta.content,
-                    decoded_payloads=threat.decoded_payloads,
-                    detection_method=f"Metadata Container ({meta.source})",
-                    origin_pass="metadata",
-                    frame_index=0,
-                    shannon_entropy=threat.max_token_entropy if threat.max_token_entropy > 0 else None,
-                    security_flags=tuple(meta_flags),
-                )
-            )
-            next_item_id += 1
+    # Stage 4 & 5: Color Science Profiling + Heuristic Evaluation
+    visible_items, pixel_quarantined = _classify_pixel_regions(detected_regions, frame_by_idx, active_config)
+    evaluated_metadata, meta_quarantined = _classify_metadata_entries(
+        raw_metadata,
+        active_config,
+        start_item_id=len(pixel_quarantined) + 1,
+    )
+    quarantined_items = pixel_quarantined + meta_quarantined
 
     # Stage 6: Status Determination & Telemetry Assembly
     if any(q.risk_level == "CRITICAL" for q in quarantined_items):

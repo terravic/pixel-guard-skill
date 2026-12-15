@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import struct
 import xml.etree.ElementTree as ET
 import zlib
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from PIL import ExifTags, Image
 
 from .models import MetadataEntry
-from .validator import PIL_LIMIT_LOCK
+from .validator import pil_image_limit
 
 logger = logging.getLogger("pixel_guard.metadata")
 
@@ -23,6 +25,23 @@ except ImportError:  # pragma: no cover
     piexif = None
 
 _PRINTABLE_CLEAN_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+_WHITESPACE_COLLAPSE_RE = re.compile(r"\s{2,}")
+_XML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_IGNORED_PIL_INFO_KEYS: frozenset[str] = frozenset({
+    "exif",
+    "icc_profile",
+    "dpi",
+    "gamma",
+    "jfif",
+    "jfif_version",
+    "jfif_unit",
+    "jfif_density",
+    "transparency",
+    "loop",
+    "duration",
+    "background",
+    "aspect",
+})
 
 # Benign standard encoder/camera tags whose numeric/enum values are ignored unless textual
 _TEXTUAL_EXIF_TAGS: set[str] = {
@@ -89,12 +108,12 @@ def sanitize_metadata_text(raw: Any, tag_name: str = "") -> str:
         return ""
 
     cleaned = _PRINTABLE_CLEAN_RE.sub(" ", decoded).strip()
-    cleaned = re.sub(r"\s{2,}", " ", cleaned)
-    return cleaned
+    return _WHITESPACE_COLLAPSE_RE.sub(" ", cleaned)
 
 
 _DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024
 _DEFAULT_MAX_CHUNK_BYTES = 1 * 1024 * 1024
+_PNG_TEXT_CHUNK_TYPES: frozenset[bytes] = frozenset({b"tEXt", b"zTXt", b"iTXt"})
 
 
 def _safe_zlib_decompress(data: bytes, max_bytes: int = _DEFAULT_MAX_CHUNK_BYTES) -> bytes:
@@ -107,10 +126,50 @@ def _safe_zlib_decompress(data: bytes, max_bytes: int = _DEFAULT_MAX_CHUNK_BYTES
     return out
 
 
-def _read_bounded_bytes(path: Path, max_bytes: int = _DEFAULT_MAX_FILE_BYTES) -> bytes:
-    """Read at most max_bytes from path to avoid unbounded memory allocation."""
-    with path.open("rb") as fh:
-        return fh.read(max_bytes)
+def _decode_png_text_chunk(
+    chunk_type: bytes,
+    chunk_data: bytes,
+    max_chunk_bytes: int,
+) -> tuple[str, str] | None:
+    """Decode a single PNG tEXt, zTXt, or iTXt chunk payload."""
+    if b"\x00" not in chunk_data:
+        return None
+    if chunk_type == b"tEXt":
+        key_bytes, val_bytes = chunk_data.split(b"\x00", 1)
+        key = key_bytes.decode("latin-1", errors="replace").strip()
+        val = sanitize_metadata_text(val_bytes[:max_chunk_bytes])
+        return (f"PNG:tEXt:{key}", val) if val else None
+
+    if chunk_type == b"zTXt":
+        key_bytes, rest = chunk_data.split(b"\x00", 1)
+        if len(rest) < 2 or rest[0] != 0:
+            return None
+        key = key_bytes.decode("latin-1", errors="replace").strip()
+        try:
+            decompressed = _safe_zlib_decompress(rest[1:], max_bytes=max_chunk_bytes)
+        except zlib.error:
+            return None
+        val = sanitize_metadata_text(decompressed)
+        return (f"PNG:zTXt:{key}", val) if val else None
+
+    # iTXt: keyword \0 comp_flag(1B) comp_method(1B) lang \0 translated_key \0 text
+    try:
+        key_bytes, rest = chunk_data.split(b"\x00", 1)
+        if len(rest) < 2:
+            return None
+        parts = rest[2:].split(b"\x00", 2)
+        if len(parts) != 3:
+            return None
+        key = key_bytes.decode("utf-8", errors="replace").strip()
+        text_bytes = (
+            _safe_zlib_decompress(parts[2], max_bytes=max_chunk_bytes)
+            if rest[0] == 1
+            else parts[2][:max_chunk_bytes]
+        )
+        val = sanitize_metadata_text(text_bytes)
+        return (f"PNG:iTXt:{key}", val) if val else None
+    except (zlib.error, ValueError):
+        return None
 
 
 def _parse_png_text_chunks(
@@ -118,68 +177,45 @@ def _parse_png_text_chunks(
     max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
     max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
 ) -> list[tuple[str, str]]:
-    """Directly parse PNG tEXt, zTXt, and iTXt chunks from binary stream with bounded decompression."""
+    """Stream PNG TLV headers to parse tEXt/zTXt/iTXt chunks without loading IDAT pixel data."""
     results: list[tuple[str, str]] = []
     try:
-        data = _read_bounded_bytes(path, max_bytes=max_file_bytes)
+        with path.open("rb") as fh:
+            limit = min(os.fstat(fh.fileno()).st_size, max_file_bytes)
+            if limit < 8 or fh.read(8) != b"\x89PNG\r\n\x1a\n":
+                return results
+
+            offset = 8
+            while offset + 8 <= limit:
+                header = fh.read(8)
+                if len(header) < 8:
+                    break
+                length = struct.unpack(">I", header[:4])[0]
+                chunk_type = header[4:8]
+                chunk_end = offset + 8 + length
+                if chunk_end + 4 > limit:
+                    break
+                if chunk_type == b"IEND":
+                    break
+
+                if chunk_type in _PNG_TEXT_CHUNK_TYPES:
+                    chunk_data = fh.read(length)
+                    if len(chunk_data) < length:
+                        break
+                    fh.seek(4, os.SEEK_CUR)  # Skip 4-byte CRC
+                    decoded = _decode_png_text_chunk(chunk_type, chunk_data, max_chunk_bytes)
+                    if decoded is not None:
+                        results.append(decoded)
+                else:
+                    fh.seek(length + 4, os.SEEK_CUR)
+                offset = chunk_end + 4
     except OSError:
         return results
-
-    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return results
-
-    offset = 8
-    total_len = len(data)
-    while offset + 8 <= total_len:
-        length = struct.unpack(">I", data[offset : offset + 4])[0]
-        chunk_type = data[offset + 4 : offset + 8]
-        chunk_start = offset + 8
-        chunk_end = chunk_start + length
-        if chunk_end + 4 > total_len:
-            break
-        chunk_data = data[chunk_start:chunk_end]
-        offset = chunk_end + 4  # Skip 4-byte CRC
-
-        if chunk_type == b"tEXt" and b"\x00" in chunk_data:
-            key_bytes, val_bytes = chunk_data.split(b"\x00", 1)
-            key = key_bytes.decode("latin-1", errors="replace").strip()
-            val = sanitize_metadata_text(val_bytes[:max_chunk_bytes])
-            if val:
-                results.append((f"PNG:tEXt:{key}", val))
-        elif chunk_type == b"zTXt" and b"\x00" in chunk_data:
-            key_bytes, rest = chunk_data.split(b"\x00", 1)
-            key = key_bytes.decode("latin-1", errors="replace").strip()
-            if len(rest) >= 2 and rest[0] == 0:
-                try:
-                    decompressed = _safe_zlib_decompress(rest[1:], max_bytes=max_chunk_bytes)
-                    val = sanitize_metadata_text(decompressed)
-                    if val:
-                        results.append((f"PNG:zTXt:{key}", val))
-                except zlib.error:
-                    pass
-        elif chunk_type == b"iTXt" and b"\x00" in chunk_data:
-            try:
-                key_bytes, rest = chunk_data.split(b"\x00", 1)
-                key = key_bytes.decode("utf-8", errors="replace").strip()
-                if len(rest) >= 2:
-                    comp_flag = rest[0]
-                    # Skip compression flag (1B) + compression method (1B), then language tag & translated keyword
-                    after_flags = rest[2:]
-                    parts = after_flags.split(b"\x00", 2)
-                    if len(parts) == 3:
-                        text_bytes = parts[2]
-                        if comp_flag == 1:
-                            text_bytes = _safe_zlib_decompress(text_bytes, max_bytes=max_chunk_bytes)
-                        else:
-                            text_bytes = text_bytes[:max_chunk_bytes]
-                        val = sanitize_metadata_text(text_bytes)
-                        if val:
-                            results.append((f"PNG:iTXt:{key}", val))
-            except (zlib.error, ValueError):
-                pass
-        elif chunk_type == b"IEND":
-            break
     return results
+
+
+def _strip_xml_tags(raw_xml: str) -> str:
+    return sanitize_metadata_text(_XML_TAG_STRIP_RE.sub(" ", raw_xml))
 
 
 def _extract_safe_xmp_strings(xmp_xml: str, max_chars: int = _DEFAULT_MAX_CHUNK_BYTES) -> list[str]:
@@ -188,8 +224,7 @@ def _extract_safe_xmp_strings(xmp_xml: str, max_chars: int = _DEFAULT_MAX_CHUNK_
     lowered = bounded_xml.lower()
     if "<!entity" in lowered or "<!doctype" in lowered:
         # Strip DOCTYPE headers rather than expanding entities; return stripped text fallback
-        stripped = re.sub(r"<[^>]+>", " ", bounded_xml)
-        clean = sanitize_metadata_text(stripped)
+        clean = _strip_xml_tags(bounded_xml)
         return [clean] if clean else []
 
     extracted: list[str] = []
@@ -210,11 +245,122 @@ def _extract_safe_xmp_strings(xmp_xml: str, max_chars: int = _DEFAULT_MAX_CHUNK_
                 if clean_attr and len(clean_attr) >= 4:
                     extracted.append(f"{local_attr}={clean_attr}")
     except ET.ParseError:
-        stripped = re.sub(r"<[^>]+>", " ", bounded_xml)
-        clean = sanitize_metadata_text(stripped)
+        clean = _strip_xml_tags(bounded_xml)
         if clean:
             extracted.append(clean)
     return extracted
+
+
+def _extract_jpeg_xmp_packet(path: Path, max_file_bytes: int, max_chunk_bytes: int) -> str | None:
+    """Scan a JPEG stream in 64 KiB chunks for a raw <x:xmpmeta>...</x:xmpmeta> packet."""
+    start_tag = b"<x:xmpmeta"
+    end_tag = b"</x:xmpmeta>"
+    overlap = len(start_tag) - 1
+    try:
+        with path.open("rb") as fh:
+            scanned = 0
+            carry = b""
+            while scanned < max_file_bytes:
+                chunk = fh.read(min(65536, max_file_bytes - scanned))
+                if not chunk:
+                    break
+                scanned += len(chunk)
+                window = carry + chunk
+                idx = window.find(start_tag)
+                if idx != -1:
+                    buf = window[idx : idx + max_chunk_bytes]
+                    while end_tag not in buf and len(buf) < max_chunk_bytes and scanned < max_file_bytes:
+                        extra = fh.read(min(65536, max_chunk_bytes - len(buf), max_file_bytes - scanned))
+                        if not extra:
+                            break
+                        scanned += len(extra)
+                        buf += extra
+                    end_idx = buf.find(end_tag)
+                    if end_idx == -1:
+                        return None
+                    return buf[: min(end_idx + len(end_tag), max_chunk_bytes)].decode("utf-8", errors="ignore")
+                carry = window[-overlap:] if len(window) >= overlap else window
+    except OSError:
+        return None
+    return None
+
+
+def _harvest_piexif(path: Path, add_entry: Callable[[str, str], None]) -> None:
+    if piexif is None:
+        return
+    try:
+        exif_dict = piexif.load(str(path))
+        for ifd_name in ("0th", "Exif", "1st", "GPS", "Interop"):
+            ifd_map = exif_dict.get(ifd_name) or {}
+            tag_table = piexif.TAGS.get(ifd_name, {})
+            for tag_id, raw_val in ifd_map.items():
+                tag_name = tag_table.get(tag_id, {}).get("name", f"Tag_{tag_id}")
+                if tag_name in _TEXTUAL_EXIF_TAGS or isinstance(raw_val, (bytes, str)):
+                    text_val = sanitize_metadata_text(raw_val, tag_name=tag_name)
+                    if text_val and not text_val.isdigit():
+                        add_entry(f"EXIF:{tag_name}", text_val)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("piexif extraction skipped on %s: %s", path.name, exc)
+
+
+def _harvest_pillow_exif_ifd(
+    ifd_map: Mapping[Any, Any],
+    fallback_prefix: str,
+    seen_contents: set[str],
+    add_entry: Callable[[str, str], None],
+) -> None:
+    for tag_id, raw_val in ifd_map.items():
+        if not isinstance(raw_val, (bytes, str, tuple)):
+            continue
+        tag_name = ExifTags.TAGS.get(tag_id, f"{fallback_prefix}_{tag_id}")
+        text_val = sanitize_metadata_text(raw_val, tag_name=str(tag_name))
+        if text_val and not text_val.isdigit() and text_val not in seen_contents:
+            add_entry(f"EXIF:{tag_name}", text_val)
+
+
+def _harvest_pillow_metadata(
+    path: Path,
+    detected_format: str,
+    max_chunk_bytes: int,
+    max_image_pixels: int,
+    seen_contents: set[str],
+    add_entry: Callable[[str, str], None],
+) -> None:
+    try:
+        with pil_image_limit(max_image_pixels):
+            with Image.open(path) as img:
+                exif = img.getexif()
+                if exif:
+                    _harvest_pillow_exif_ifd(exif, "Tag", seen_contents, add_entry)
+                    try:
+                        _harvest_pillow_exif_ifd(exif.get_ifd(0x8769), "SubTag", seen_contents, add_entry)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                for info_key, info_val in (img.info or {}).items():
+                    if info_key in _IGNORED_PIL_INFO_KEYS:
+                        continue
+                    if "xmp" in info_key.lower():
+                        raw_xmp = (
+                            info_val[:max_chunk_bytes].decode("utf-8", errors="ignore")
+                            if isinstance(info_val, bytes)
+                            else str(info_val)[:max_chunk_bytes]
+                        )
+                        xmp_pieces = _extract_safe_xmp_strings(raw_xmp, max_chars=max_chunk_bytes)
+                        for xmp_piece in xmp_pieces:
+                            add_entry("XMP:Packet", xmp_piece)
+                        if not xmp_pieces:
+                            xmp_str = sanitize_metadata_text(
+                                info_val[:max_chunk_bytes] if isinstance(info_val, (bytes, str)) else info_val
+                            )
+                            if xmp_str:
+                                add_entry("XMP:Packet", xmp_str[:max_chunk_bytes])
+                    elif isinstance(info_val, (str, bytes)):
+                        clean_info = sanitize_metadata_text(info_val[:max_chunk_bytes])
+                        if clean_info:
+                            add_entry(f"{detected_format}:{info_key}", clean_info)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Pillow metadata inspection warning on %s: %s", path.name, exc)
 
 
 def harvest_metadata(
@@ -227,6 +373,7 @@ def harvest_metadata(
     """Harvest textual metadata across EXIF, PNG chunks, XMP, IPTC, and GIF comments."""
     path = Path(image_path)
     seen: set[tuple[str, str]] = set()
+    seen_contents: set[str] = set()
     entries: list[MetadataEntry] = []
 
     def _add(source: str, content: str) -> None:
@@ -235,82 +382,15 @@ def harvest_metadata(
         dedup_key = (source, content)
         if dedup_key not in seen:
             seen.add(dedup_key)
+            seen_contents.add(content)
             entries.append(MetadataEntry(source=source, content=content))
 
-    # 1. Parse EXIF via piexif when available (JPEG / TIFF / WEBP)
-    if piexif is not None and detected_format in {"JPEG", "TIFF", "WEBP"}:
-        try:
-            exif_dict = piexif.load(str(path))
-            for ifd_name in ("0th", "Exif", "1st", "GPS", "Interop"):
-                ifd_map = exif_dict.get(ifd_name) or {}
-                tag_table = piexif.TAGS.get(ifd_name, {})
-                for tag_id, raw_val in ifd_map.items():
-                    tag_info = tag_table.get(tag_id, {})
-                    tag_name = tag_info.get("name", f"Tag_{tag_id}")
-                    if tag_name in _TEXTUAL_EXIF_TAGS or isinstance(raw_val, (bytes, str)):
-                        text_val = sanitize_metadata_text(raw_val, tag_name=tag_name)
-                        if text_val and not text_val.isdigit():
-                            _add(f"EXIF:{tag_name}", text_val)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("piexif extraction skipped on %s: %s", path.name, exc)
+    if detected_format in {"JPEG", "TIFF", "WEBP"}:
+        _harvest_piexif(path, _add)
 
-    # 2. Parse Pillow getexif(), info dictionary, XMP, and GIF comments
-    try:
-        with PIL_LIMIT_LOCK:
-            previous_limit = Image.MAX_IMAGE_PIXELS
-            Image.MAX_IMAGE_PIXELS = max_image_pixels
-            try:
-                with Image.open(path) as img:
-                    exif = img.getexif()
-                    if exif:
-                        for tag_id, raw_val in exif.items():
-                            tag_name = ExifTags.TAGS.get(tag_id, f"Tag_{tag_id}")
-                            if isinstance(raw_val, (bytes, str, tuple)):
-                                text_val = sanitize_metadata_text(raw_val, tag_name=str(tag_name))
-                                if text_val and not text_val.isdigit():
-                                    if not any(e.content == text_val for e in entries):
-                                        _add(f"EXIF:{tag_name}", text_val)
+    _harvest_pillow_metadata(path, detected_format, max_chunk_bytes, max_image_pixels, seen_contents, _add)
 
-                        # Inspect Exif sub-IFD (0x8769) via Pillow as fallback
-                        try:
-                            sub_exif = exif.get_ifd(0x8769)
-                            for sub_id, raw_val in sub_exif.items():
-                                tag_name = ExifTags.TAGS.get(sub_id, f"SubTag_{sub_id}")
-                                if isinstance(raw_val, (bytes, str, tuple)):
-                                    text_val = sanitize_metadata_text(raw_val, tag_name=str(tag_name))
-                                    if text_val and not text_val.isdigit():
-                                        if not any(e.content == text_val for e in entries):
-                                            _add(f"EXIF:{tag_name}", text_val)
-                        except Exception:  # noqa: BLE001
-                            pass
-
-                    for info_key, info_val in (img.info or {}).items():
-                        if info_key in {"exif", "icc_profile", "dpi", "gamma", "jfif", "jfif_version", "jfif_unit", "jfif_density", "transparency", "loop", "duration", "background", "aspect"}:
-                            continue
-                        if "xmp" in info_key.lower():
-                            xmp_str = sanitize_metadata_text(info_val)
-                            raw_xmp = (
-                                info_val[:max_chunk_bytes].decode("utf-8", errors="ignore")
-                                if isinstance(info_val, bytes)
-                                else str(info_val)[:max_chunk_bytes]
-                            )
-                            xmp_pieces = _extract_safe_xmp_strings(raw_xmp, max_chars=max_chunk_bytes)
-                            for xmp_piece in xmp_pieces:
-                                _add("XMP:Packet", xmp_piece)
-                            if not xmp_pieces and xmp_str:
-                                _add("XMP:Packet", xmp_str[:max_chunk_bytes])
-                        elif isinstance(info_val, (str, bytes)):
-                            bounded_val = info_val[:max_chunk_bytes]
-                            clean_info = sanitize_metadata_text(bounded_val)
-                            if clean_info:
-                                prefix = "GIF" if detected_format == "GIF" else detected_format
-                                _add(f"{prefix}:{info_key}", clean_info)
-            finally:
-                Image.MAX_IMAGE_PIXELS = previous_limit
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("Pillow metadata inspection warning on %s: %s", path.name, exc)
-
-    # 3. Direct PNG chunk scan so multiple tEXt/zTXt/iTXt chunks with identical keys are preserved
+    # Direct PNG chunk scan so multiple tEXt/zTXt/iTXt chunks with identical keys are preserved
     if detected_format == "PNG":
         for chunk_source, chunk_val in _parse_png_text_chunks(
             path,
@@ -321,27 +401,19 @@ def harvest_metadata(
                 xmp_pieces = _extract_safe_xmp_strings(chunk_val, max_chars=max_chunk_bytes)
                 if xmp_pieces:
                     for xmp_piece in xmp_pieces:
-                        if not any(e.content == xmp_piece for e in entries):
+                        if xmp_piece not in seen_contents:
                             _add("XMP:Packet", xmp_piece)
-                elif not any(e.content == chunk_val for e in entries):
+                elif chunk_val not in seen_contents:
                     _add("XMP:Packet", chunk_val)
-            elif not any(e.content == chunk_val for e in entries):
+            elif chunk_val not in seen_contents:
                 _add(chunk_source, chunk_val)
 
-    # 4. Scan raw JPEG APP1 XMP packet if present and missed by Pillow
+    # Scan raw JPEG APP1 XMP packet if present and missed by Pillow
     if detected_format == "JPEG":
-        try:
-            raw_bytes = _read_bounded_bytes(path, max_bytes=max_file_bytes)
-            start_tag = b"<x:xmpmeta"
-            idx = raw_bytes.find(start_tag)
-            if idx != -1:
-                end_idx = raw_bytes.find(b"</x:xmpmeta>", idx)
-                if end_idx != -1:
-                    packet = raw_bytes[idx : min(end_idx + 12, idx + max_chunk_bytes)].decode("utf-8", errors="ignore")
-                    for xmp_piece in _extract_safe_xmp_strings(packet, max_chars=max_chunk_bytes):
-                        if not any(e.content == xmp_piece for e in entries):
-                            _add("XMP:Packet", xmp_piece)
-        except OSError:
-            pass
+        packet = _extract_jpeg_xmp_packet(path, max_file_bytes=max_file_bytes, max_chunk_bytes=max_chunk_bytes)
+        if packet:
+            for xmp_piece in _extract_safe_xmp_strings(packet, max_chars=max_chunk_bytes):
+                if xmp_piece not in seen_contents:
+                    _add("XMP:Packet", xmp_piece)
 
     return entries

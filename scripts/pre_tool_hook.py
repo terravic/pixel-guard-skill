@@ -13,14 +13,8 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from pixel_guard import (  # noqa: E402
-    PixelGuardError,
-    ScanConfig,
-    format_markdown_report,
-    scan_image,
-)
-
-_IMAGE_EXTENSIONS: set[str] = {
+# Kept stdlib-local so non-image tool calls exit in milliseconds without importing cv2/PIL/numpy.
+_IMAGE_EXTENSIONS: frozenset[str] = frozenset({
     ".jpg",
     ".jpeg",
     ".png",
@@ -32,9 +26,9 @@ _IMAGE_EXTENSIONS: set[str] = {
     ".pbm",
     ".pgm",
     ".ppm",
-}
+})
 
-_GATED_TOOLS: set[str] = {"view_file", "read_file", "read", "open_file"}
+_GATED_TOOLS: frozenset[str] = frozenset({"view_file", "read_file", "read", "open_file"})
 
 
 def _extract_target_path(tool_args: dict[str, Any]) -> str | None:
@@ -83,10 +77,12 @@ def evaluate_hook_payload(payload: Any) -> dict[str, Any]:
             ),
         }
 
+    # Defer heavy CV/PIL/numpy imports until a gated image actually requires scanning.
+    from pixel_guard import PixelGuardError, ScanConfig, format_markdown_report, scan_image
+
     try:
         cfg = ScanConfig.from_env()
         report = scan_image(target_path, config=cfg)
-        md_report = format_markdown_report(report)
     except PixelGuardError as exc:
         return {
             "decision": "deny",
@@ -96,6 +92,7 @@ def evaluate_hook_payload(payload: Any) -> dict[str, Any]:
         }
 
     if report.scan_status in {"CRITICAL INJECTION DETECTED", "WARNING"}:
+        md_report = format_markdown_report(report)
         return {
             "decision": "deny",
             "reason": (
@@ -106,6 +103,7 @@ def evaluate_hook_payload(payload: Any) -> dict[str, Any]:
         }
 
     if hook_mode == "strict_airgap":
+        md_report = format_markdown_report(report)
         return {
             "decision": "deny",
             "reason": (
@@ -128,10 +126,6 @@ def main() -> int:
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
-        sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
-        return 0
-
-    if not isinstance(payload, dict):
         sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
         return 0
 

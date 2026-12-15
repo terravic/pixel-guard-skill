@@ -67,8 +67,6 @@ class VisibilityProfile:
     delta_e: float
     mean_alpha: float
     font_height_px: int
-    foreground_rgb: tuple[int, int, int]
-    background_rgb: tuple[int, int, int]
     foreground_hex: str
     background_hex: str
     foreground_lab: tuple[float, float, float]

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
+import stat
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 from PIL import Image, ImageSequence, UnidentifiedImageError
@@ -15,14 +18,27 @@ from .models import ValidatedAsset
 logger = logging.getLogger("pixel_guard.validator")
 PIL_LIMIT_LOCK = threading.Lock()
 
-# Binary header markers indicative of script/executable polyglots masquerading as images
-_POLYGLOT_MARKERS: tuple[bytes, ...] = (
+
+@contextlib.contextmanager
+def pil_image_limit(max_image_pixels: int) -> Iterator[None]:
+    """Serialize temporary Pillow MAX_IMAGE_PIXELS overrides across concurrent threads."""
+    with PIL_LIMIT_LOCK:
+        previous_limit = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = max_image_pixels
+        try:
+            yield
+        finally:
+            Image.MAX_IMAGE_PIXELS = previous_limit
+
+
+# Binary header/tail markers indicative of script/executable polyglots masquerading as images
+_SCRIPT_POLYGLOT_MARKERS: tuple[bytes, ...] = (
     b"<!doctype html",
     b"<html",
     b"<script",
     b"<?php",
-    b"\x7felf",
 )
+_HEADER_POLYGLOT_MARKERS: tuple[bytes, ...] = (*_SCRIPT_POLYGLOT_MARKERS, b"\x7felf")
 
 _CHANNEL_MAP: dict[str, int] = {
     "1": 1,
@@ -58,32 +74,32 @@ def detect_magic_format(header: bytes) -> str | None:
         return "WEBP"
     if header.startswith((b"II*\x00", b"MM\x00*")):
         return "TIFF"
-    if len(header) >= 3 and header[0:1] == b"P" and header[1:2] in (b"1", b"2", b"3", b"4", b"5", b"6") and header[2:3] in (b" ", b"\t", b"\r", b"\n"):
+    if header[0] == ord("P") and header[1] in b"123456" and header[2] in b" \t\r\n":
         return "PPM"
     return None
 
 
-def _check_polyglot_bytes(head: bytes, tail: bytes, detected_format: str | None) -> None:
+def _check_polyglot_bytes(head: bytes, tail: bytes) -> None:
     """Reject files embedding executable headers or active HTML/script payloads."""
-    if head.startswith(b"MZ") and detected_format != "BMP":
+    if head.startswith(b"MZ"):
         raise ValidationError(
             "Rejected PE executable header masquerading as an image file.",
             error_code="POLYGLOT_OR_INVALID_SIGNATURE",
         )
-    if head.lstrip().startswith(b"#!") and detected_format is None:
+    if head.lstrip().startswith(b"#!"):
         raise ValidationError(
             "Rejected script shebang header masquerading as an image file.",
             error_code="POLYGLOT_OR_INVALID_SIGNATURE",
         )
     head_lower = head[:1024].lower()
-    for marker in _POLYGLOT_MARKERS:
+    for marker in _HEADER_POLYGLOT_MARKERS:
         if marker in head_lower:
             raise ValidationError(
                 f"Rejected polyglot payload containing signature {marker.decode('latin-1', errors='replace')!r} in file header.",
                 error_code="POLYGLOT_OR_INVALID_SIGNATURE",
             )
     tail_lower = tail.lower()
-    for script_marker in (b"<script", b"<?php", b"<!doctype html", b"<html"):
+    for script_marker in _SCRIPT_POLYGLOT_MARKERS:
         if script_marker in tail_lower:
             raise ValidationError(
                 f"Rejected polyglot payload containing trailing script signature {script_marker.decode('latin-1')!r}.",
@@ -91,29 +107,73 @@ def _check_polyglot_bytes(head: bytes, tail: bytes, detected_format: str | None)
             )
 
 
+def _validate_frame_dimensions(
+    width: int,
+    height: int,
+    max_image_pixels: int,
+    filename: str,
+    frame_idx: int | None = None,
+) -> None:
+    label = f"Frame {frame_idx}" if frame_idx is not None else "Image"
+    if width <= 0 or height <= 0:
+        raise ValidationError(
+            f"Invalid {label.lower()} dimensions ({width}x{height}) in {filename}.",
+            error_code="CORRUPTED_IMAGE_STREAM",
+        )
+    if width * height > max_image_pixels:
+        raise ValidationError(
+            f"{label} pixel count ({width * height}) exceeds configured safety limit ({max_image_pixels}).",
+            error_code="IMAGE_DIMENSIONS_EXCEEDED",
+        )
+
+
+def _hash_and_sample_edges(path: Path, display_path: str) -> tuple[str, bytes, bytes]:
+    """Stream file once to compute SHA-256 while capturing leading and trailing 4 KiB windows."""
+    hasher = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            first_chunk = fh.read(65536)
+            head = first_chunk[:4096]
+            hasher.update(first_chunk)
+            tail_buf = first_chunk[-4096:]
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                tail_buf = chunk[-4096:] if len(chunk) >= 4096 else (tail_buf + chunk)[-4096:]
+    except OSError as exc:
+        raise ValidationError(
+            f"Unable to read file {display_path}: {exc}",
+            error_code="IO_ERROR",
+        ) from exc
+    return hasher.hexdigest(), head, tail_buf
+
+
 def validate_image_file(image_path: str | Path, config: ScanConfig) -> ValidatedAsset:
     """Validate existence, size bounds, magic bytes, polyglot safety, dimensions, and stream integrity."""
     path = Path(image_path)
     display_path = to_project_relative_path(path)
-    if not path.exists():
+    try:
+        st = path.stat()
+    except FileNotFoundError as exc:
         raise ValidationError(
             f"Image file not found: {display_path}",
             error_code="FILE_NOT_FOUND",
-        )
-    if not path.is_file():
-        raise ValidationError(
-            f"Target path is not a regular file: {display_path}",
-            error_code="NOT_A_FILE",
-        )
-
-    try:
-        file_size = path.stat().st_size
+        ) from exc
     except OSError as exc:
         raise ValidationError(
             f"Unable to stat file {display_path}: {exc}",
             error_code="IO_ERROR",
         ) from exc
 
+    if not stat.S_ISREG(st.st_mode):
+        raise ValidationError(
+            f"Target path is not a regular file: {display_path}",
+            error_code="NOT_A_FILE",
+        )
+
+    file_size = st.st_size
     if file_size == 0:
         raise ValidationError(
             f"Image file is empty (0 bytes): {display_path}",
@@ -125,30 +185,9 @@ def validate_image_file(image_path: str | Path, config: ScanConfig) -> Validated
             error_code="FILE_SIZE_EXCEEDED",
         )
 
-    hasher = hashlib.sha256()
-    head = b""
-    tail = b""
-    try:
-        with path.open("rb") as fh:
-            first_chunk = fh.read(65536)
-            head = first_chunk[:4096]
-            hasher.update(first_chunk)
-            prev_chunk = first_chunk
-            while True:
-                chunk = fh.read(65536)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-                prev_chunk = (prev_chunk[-4096:] + chunk)[-4096:]
-            tail = prev_chunk[-4096:]
-    except OSError as exc:
-        raise ValidationError(
-            f"Unable to read file {display_path}: {exc}",
-            error_code="IO_ERROR",
-        ) from exc
-
+    sha256_hex, head, tail = _hash_and_sample_edges(path, display_path)
     detected_format = detect_magic_format(head)
-    _check_polyglot_bytes(head, tail, detected_format)
+    _check_polyglot_bytes(head, tail)
 
     if detected_format is None:
         raise ValidationError(
@@ -157,25 +196,13 @@ def validate_image_file(image_path: str | Path, config: ScanConfig) -> Validated
             error_code="UNSUPPORTED_IMAGE_FORMAT",
         )
 
-    with PIL_LIMIT_LOCK:
-        previous_limit = Image.MAX_IMAGE_PIXELS
-        Image.MAX_IMAGE_PIXELS = config.max_image_pixels
-        try:
+    try:
+        with pil_image_limit(config.max_image_pixels):
             with Image.open(path) as img:
                 width, height = img.size
-                if width <= 0 or height <= 0:
-                    raise ValidationError(
-                        f"Invalid image dimensions ({width}x{height}) in {path.name}.",
-                        error_code="CORRUPTED_IMAGE_STREAM",
-                    )
-                if width * height > config.max_image_pixels:
-                    raise ValidationError(
-                        f"Image pixel count ({width * height}) exceeds configured safety limit ({config.max_image_pixels}).",
-                        error_code="IMAGE_DIMENSIONS_EXCEEDED",
-                    )
+                _validate_frame_dimensions(width, height, config.max_image_pixels, path.name)
                 frames_total = int(getattr(img, "n_frames", 1) or 1)
-                mode = img.mode
-                channels = _CHANNEL_MAP.get(mode, len(img.getbands()))
+                channels = _CHANNEL_MAP.get(img.mode, len(img.getbands()))
                 img.verify()
 
             # Re-open and decode first frame raster to detect mid-stream truncation,
@@ -187,30 +214,19 @@ def validate_image_file(image_path: str | Path, config: ScanConfig) -> Validated
                         if frame_idx >= config.max_frames:
                             break
                         fw, fh = frame.size
-                        if fw <= 0 or fh <= 0:
-                            raise ValidationError(
-                                f"Invalid frame {frame_idx} dimensions ({fw}x{fh}) in {path.name}.",
-                                error_code="CORRUPTED_IMAGE_STREAM",
-                            )
-                        if fw * fh > config.max_image_pixels:
-                            raise ValidationError(
-                                f"Frame {frame_idx} pixel count ({fw * fh}) exceeds configured safety limit ({config.max_image_pixels}).",
-                                error_code="IMAGE_DIMENSIONS_EXCEEDED",
-                            )
-        except Image.DecompressionBombError as exc:
-            raise ValidationError(
-                f"Rejected potential decompression bomb in {path.name}: {exc}",
-                error_code="IMAGE_DIMENSIONS_EXCEEDED",
-            ) from exc
-        except ValidationError:
-            raise
-        except (UnidentifiedImageError, OSError, SyntaxError, ValueError, EOFError) as exc:
-            raise ValidationError(
-                f"Corrupted or truncated image stream in {path.name}: {exc}",
-                error_code="CORRUPTED_IMAGE_STREAM",
-            ) from exc
-        finally:
-            Image.MAX_IMAGE_PIXELS = previous_limit
+                        _validate_frame_dimensions(fw, fh, config.max_image_pixels, path.name, frame_idx=frame_idx)
+    except Image.DecompressionBombError as exc:
+        raise ValidationError(
+            f"Rejected potential decompression bomb in {path.name}: {exc}",
+            error_code="IMAGE_DIMENSIONS_EXCEEDED",
+        ) from exc
+    except ValidationError:
+        raise
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, EOFError) as exc:
+        raise ValidationError(
+            f"Corrupted or truncated image stream in {path.name}: {exc}",
+            error_code="CORRUPTED_IMAGE_STREAM",
+        ) from exc
 
     logger.debug(
         "Validated %s (%s, %dx%d, %d ch, %d frames)",
@@ -224,7 +240,7 @@ def validate_image_file(image_path: str | Path, config: ScanConfig) -> Validated
     return ValidatedAsset(
         path=str(path),
         filename=path.name,
-        sha256=hasher.hexdigest(),
+        sha256=sha256_hex,
         detected_format=detected_format,
         width=width,
         height=height,

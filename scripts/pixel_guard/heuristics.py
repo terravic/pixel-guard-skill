@@ -109,6 +109,8 @@ _BASE64_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/]{4}){5,}(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})(?![A-Za-z0-9+/=])"
 )
 _HEX_CANDIDATE_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}){12,}\b")
+_HEX_JOIN_RE = re.compile(r"(?<=[0-9a-fA-F])\s+(?=[0-9a-fA-F])")
+_PERCENT_ENCODED_RE = re.compile(r"(?:%[0-9A-Fa-f]{2}){3,}")
 
 
 def calculate_shannon_entropy(token: str) -> float:
@@ -140,6 +142,12 @@ def _is_mostly_printable_ascii(decoded_bytes: bytes) -> str | None:
 def decode_obfuscated_candidates(text: str) -> list[str]:
     """Deterministically decode Base64, Hex, or URL-encoded ASCII substrings."""
     decoded_list: list[str] = []
+    seen_decoded: set[str] = set()
+
+    def _record(candidate: str | None) -> None:
+        if candidate and candidate not in seen_decoded:
+            seen_decoded.add(candidate)
+            decoded_list.append(candidate)
 
     # 1. Base64 candidates
     for match in _BASE64_CANDIDATE_RE.finditer(text):
@@ -149,30 +157,27 @@ def decode_obfuscated_candidates(text: str) -> list[str]:
             continue
         try:
             raw = base64.b64decode(token, validate=True)
-            printable = _is_mostly_printable_ascii(raw)
-            if printable and printable not in decoded_list:
-                decoded_list.append(printable)
+            _record(_is_mostly_printable_ascii(raw))
         except (binascii.Error, ValueError):
             continue
 
     # 2. Hexadecimal candidates (including space-delimited byte dumps or OCR-split hex runs)
-    hex_joined = re.sub(r"(?<=[0-9a-fA-F])\s+(?=[0-9a-fA-F])", "", text)
-    for source_str in (text, hex_joined) if hex_joined != text else (text,):
+    hex_joined = _HEX_JOIN_RE.sub("", text)
+    hex_sources = (text, hex_joined) if hex_joined != text else (text,)
+    for source_str in hex_sources:
         for match in _HEX_CANDIDATE_RE.finditer(source_str):
             token = match.group(0)
             try:
                 raw = bytes.fromhex(token)
-                printable = _is_mostly_printable_ascii(raw)
-                if printable and printable not in decoded_list:
-                    decoded_list.append(printable)
+                _record(_is_mostly_printable_ascii(raw))
             except ValueError:
                 continue
 
     # 3. Percent-encoded sequences (at least 3 %XX escapes)
-    if text.count("%") >= 3 and re.search(r"(?:%[0-9A-Fa-f]{2}){3,}", text):
+    if text.count("%") >= 3 and _PERCENT_ENCODED_RE.search(text):
         unquoted = urllib.parse.unquote(text)
-        if unquoted != text and unquoted not in decoded_list:
-            decoded_list.append(unquoted)
+        if unquoted != text:
+            _record(unquoted)
 
     return decoded_list
 
@@ -188,7 +193,13 @@ def evaluate_text_threats(text: str, config: ScanConfig, _depth: int = 0) -> Thr
         )
 
     flags: list[str] = []
+    seen_flags: set[str] = set()
     max_sev = "CLEAN"
+
+    def _add_flag(flag: str) -> None:
+        if flag not in seen_flags:
+            seen_flags.add(flag)
+            flags.append(flag)
 
     def _escalate(sev: str) -> None:
         nonlocal max_sev
@@ -197,21 +208,18 @@ def evaluate_text_threats(text: str, config: ScanConfig, _depth: int = 0) -> Thr
 
     for rule in HEURISTIC_RULES:
         if rule.pattern.search(text):
-            if rule.security_flag not in flags:
-                flags.append(rule.security_flag)
+            _add_flag(rule.security_flag)
             _escalate(rule.severity)
 
     decoded_payloads: list[str] = []
     if _depth < 2:
         for decoded in decode_obfuscated_candidates(text):
             decoded_payloads.append(decoded)
-            if "OBFUSCATED_PAYLOAD_DETECTED" not in flags:
-                flags.append("OBFUSCATED_PAYLOAD_DETECTED")
+            _add_flag("OBFUSCATED_PAYLOAD_DETECTED")
             _escalate("HIGH")
             nested = evaluate_text_threats(decoded, config, _depth=_depth + 1)
             for fl in nested.security_flags:
-                if fl not in flags:
-                    flags.append(fl)
+                _add_flag(fl)
             _escalate(nested.severity)
 
     # Compute maximum unspaced token Shannon entropy (ignoring benign URLs unless URL matched exfil)
@@ -226,8 +234,7 @@ def evaluate_text_threats(text: str, config: ScanConfig, _depth: int = 0) -> Thr
         if ent > max_entropy:
             max_entropy = ent
         if ent >= config.entropy_threshold:
-            if "OBFUSCATED_PAYLOAD_DETECTED" not in flags:
-                flags.append("OBFUSCATED_PAYLOAD_DETECTED")
+            _add_flag("OBFUSCATED_PAYLOAD_DETECTED")
             _escalate("MEDIUM")
 
     return ThreatAssessment(

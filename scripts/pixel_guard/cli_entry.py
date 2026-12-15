@@ -15,6 +15,7 @@ from .config import OCREngineUnavailableError, PixelGuardError, ScanConfig, Vali
 from .dashboard import (
     DEFAULT_STUDIO_PORT,
     DashboardSSEServer,
+    attach_dashboard_previews,
     default_dashboard_path,
     ensure_studio_daemon,
     write_dashboard_file,
@@ -131,19 +132,48 @@ def _validate_port(flag_name: str, port: int) -> None:
         )
 
 
+def _configure_windows_stdio() -> None:
+    if os.name != "nt":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+
+
+def _resolve_dashboard_path(raw_arg: str | None) -> Path:
+    if raw_arg is not None and raw_arg.strip():
+        return Path(raw_arg)
+    return default_dashboard_path()
+
+
+def _write_report_output(rendered: str, output_arg: str | None) -> None:
+    if not output_arg:
+        sys.stdout.write(rendered)
+        return
+    out_path = Path(output_arg)
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+    except OSError as exc:
+        raise PixelGuardError(f"Failed to write output report to {out_path}: {exc}") from exc
+
+
+def _run_studio_server(server: DashboardSSEServer) -> None:
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.shutdown()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Execute the pixel-guard CLI and return a deterministic POSIX exit code."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-
-    if os.name == "nt":
-        for stream in (sys.stdout, sys.stderr):
-            reconfigure = getattr(stream, "reconfigure", None)
-            if callable(reconfigure):
-                try:
-                    reconfigure(encoding="utf-8", errors="replace")
-                except OSError:
-                    pass
+    _configure_windows_stdio()
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.WARNING,
@@ -161,11 +191,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 error_code="INVALID_CONFIGURATION",
             )
 
-        if args.config:
-            cfg = ScanConfig.from_json_file(Path(args.config))
-        else:
-            cfg = ScanConfig.from_env()
-
+        cfg = ScanConfig.from_json_file(Path(args.config)) if args.config else ScanConfig.from_env()
         cfg = cfg.with_overrides(
             {
                 "wcag_contrast_threshold": args.wcag_min,
@@ -187,10 +213,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 idle_timeout_seconds=args.studio_idle_timeout,
                 source_image_path=args.image_path,
             )
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                server.shutdown()
+            _run_studio_server(server)
             return 0
 
         rendered = (
@@ -198,24 +221,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.format == "json"
             else format_markdown_report(report)
         )
+        _write_report_output(rendered, args.output)
 
-        if args.output:
-            out_path = Path(args.output)
-            try:
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_text(rendered, encoding="utf-8")
-            except OSError as exc:
-                raise PixelGuardError(f"Failed to write output report to {out_path}: {exc}") from exc
-        else:
-            sys.stdout.write(rendered)
-
+        target_dash = _resolve_dashboard_path(args.dashboard)
+        enriched_report: dict | None = None
         if not args.no_dashboard:
             active_port = args.sse_port if args.sse_port is not None else args.studio_port
             studio_url = f"http://127.0.0.1:{active_port}"
-            target_dash = (
-                Path(args.dashboard)
-                if (args.dashboard is not None and args.dashboard.strip() != "")
-                else default_dashboard_path()
+            enriched_report = attach_dashboard_previews(
+                report,
+                source_image_path=args.image_path,
+                max_image_pixels=cfg.max_image_pixels,
             )
             no_auto_daemon = (
                 args.static_only
@@ -224,7 +240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             if not no_auto_daemon:
                 live_url = ensure_studio_daemon(
-                    report,
+                    enriched_report,
                     dashboard_path=target_dash,
                     port=args.studio_port,
                     source_image_path=args.image_path,
@@ -233,7 +249,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if live_url:
                     studio_url = live_url
             write_dashboard_file(
-                report,
+                enriched_report,
                 output_path=target_dash,
                 studio_api_url=studio_url,
                 source_image_path=args.image_path,
@@ -241,26 +257,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         if args.sse_port is not None:
-            dash_target = (
-                Path(args.dashboard)
-                if (args.dashboard is not None and args.dashboard.strip() != "")
-                else default_dashboard_path()
-            )
             server = DashboardSSEServer(
-                report,
+                enriched_report if enriched_report is not None else report,
                 host="127.0.0.1",
                 port=args.sse_port,
-                dashboard_file_path=dash_target,
+                dashboard_file_path=target_dash,
                 config=cfg,
                 source_image_path=args.image_path,
             )
             sys.stderr.write(
                 f"Serving pixel-guard Studio at http://{server.host}:{server.port}/dashboard.html (Ctrl+C to stop)\n"
             )
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                server.shutdown()
+            _run_studio_server(server)
 
         if args.fail_on_findings:
             if report.scan_status == "CRITICAL INJECTION DETECTED":

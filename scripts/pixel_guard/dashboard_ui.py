@@ -18,14 +18,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       --control-border-aa: #787774;
       --text-primary: #1C1917;
       --text-secondary: #57534E;
-      --text-muted-token: #787774;
       --checker-a: #F3F2F0;
       --checker-b: #E7E5E4;
-      --viz-teal: #0D9488;
-      --viz-amber: #D97706;
-      --viz-indigo: #4F46E5;
-      --viz-emerald: #059669;
-      --viz-rose: #E11D48;
       --btn-teal-bg-aa: #0F766E;
       --text-teal-aa: #0F766E;
       --text-emerald-aa: #047857;
@@ -45,7 +39,6 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       --control-border-aa: #757785;
       --text-primary: #ECE8E2;
       --text-secondary: #9A9895;
-      --text-muted-token: #9A9895;
       --checker-a: #121318;
       --checker-b: #1D1F27;
       --btn-teal-bg-aa: #0F766E;
@@ -1019,8 +1012,6 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           btn.classList.toggle("active", isSelected);
           btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
         });
-
-        renderVisualizations();
       }
 
       ["light", "dark", "system"].forEach(function (m) {
@@ -1398,7 +1389,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         renderChannelBreakdown();
       }
 
-      function setImageViewMode(mode) {
+      function setImageViewMode(mode, skipRender) {
         state.imageViewMode = mode;
         const btnOrig = document.getElementById("view-btn-original");
         const btnRev = document.getElementById("view-btn-reveal");
@@ -1410,7 +1401,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           btnRev.classList.toggle("active", mode === "reveal");
           btnRev.setAttribute("aria-pressed", mode === "reveal" ? "true" : "false");
         }
-        if (state.report) renderInspectedImageAndBoxes();
+        if (!skipRender && state.report) renderInspectedImageAndBoxes();
       }
 
       function setImageToolbarDisabled(isDisabled) {
@@ -1449,7 +1440,6 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           if (el) el.textContent = "0";
         });
 
-        // Update header pill and clear previous image overlays
         const pill = document.getElementById("hdr-status");
         if (pill) {
           pill.textContent = "SCANNING...";
@@ -1484,7 +1474,6 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           loadingNotice.style.display = "none";
         }
 
-        // Show processing card alongside the loaded image
         const procPane = document.getElementById("pane-processing-status");
         const procTitle = document.getElementById("proc-pane-title");
         const procBadge = document.getElementById("proc-pane-badge");
@@ -1552,6 +1541,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (procBox) procBox.textContent = messageText;
       }
 
+      const STATUS_FEEDBACK = {
+        PASSED: { tone: "ok", tag: "[PASSED] " },
+        WARNING: { tone: "warn", tag: "[WARNING] " },
+      };
+
       function applyNewScanReport(newReport) {
         state.uploadSeq = (state.uploadSeq || 0) + 1;
         state.isScanning = false;
@@ -1559,18 +1553,15 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         state.report = newReport;
         state.activeFrameIndex = 0;
         state.selectedQuarantineId = null;
-        setImageViewMode("original");
+        setImageViewMode("original", true);
         renderVisualizations();
         const frames = getPreviewFrames(newReport);
         const pageInfo = frames.length > 1 ? " [" + frames.length + " pages]" : "";
-        const tone = newReport.scan_status === "PASSED"
-          ? "ok"
-          : (newReport.scan_status === "WARNING" ? "warn" : "error");
-        const statusTag = tone === "ok" ? "[PASSED] " : (tone === "warn" ? "[WARNING] " : "[ALERT] ");
+        const meta = STATUS_FEEDBACK[newReport.scan_status] || { tone: "error", tag: "[ALERT] " };
         setFeedback(
-          statusTag + "Executed Pixel Guard on " + newReport.image_filename + pageInfo + " -> " + newReport.scan_status +
+          meta.tag + "Executed Pixel Guard on " + newReport.image_filename + pageInfo + " -> " + newReport.scan_status +
           " (" + safeNum(newReport.elapsed_ms).toFixed(1) + " ms)",
-          tone
+          meta.tone
         );
       }
 
@@ -1724,6 +1715,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       })();
 
       applyTheme(state.themeMode);
+      renderVisualizations();
     })();
   </script>
 </body>

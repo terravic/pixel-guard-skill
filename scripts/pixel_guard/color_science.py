@@ -13,6 +13,25 @@ from .models import DetectedRegion, VisibilityProfile
 from .preprocessor import ExtractedFrame
 
 
+_SRGB_TO_LINEAR_LUT: tuple[float, ...] = tuple(
+    (c / 255.0) / 12.92 if (c / 255.0) <= 0.04045 else (((c / 255.0) + 0.055) / 1.055) ** 2.4
+    for c in range(256)
+)
+_LAB_EPS = 216.0 / 24389.0
+_LAB_KAPPA = 24389.0 / 27.0
+
+
+def _linearize_srgb_channel(channel: int) -> float:
+    if 0 <= channel <= 255:
+        return _SRGB_TO_LINEAR_LUT[channel]
+    s = channel / 255.0
+    return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+
+def _lab_transfer(t: float) -> float:
+    return t ** (1.0 / 3.0) if t > _LAB_EPS else (_LAB_KAPPA * t + 16.0) / 116.0
+
+
 def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
     """Format an 8-bit (R, G, B) tuple as uppercase #RRGGBB."""
     return f"#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
@@ -20,10 +39,9 @@ def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
 
 @functools.lru_cache(maxsize=4096)
 def _cached_srgb_luminance(r: int, g: int, b: int) -> float:
-    sr, sg, sb = r / 255.0, g / 255.0, b / 255.0
-    lr = sr / 12.92 if sr <= 0.04045 else ((sr + 0.055) / 1.055) ** 2.4
-    lg = sg / 12.92 if sg <= 0.04045 else ((sg + 0.055) / 1.055) ** 2.4
-    lb = sb / 12.92 if sb <= 0.04045 else ((sb + 0.055) / 1.055) ** 2.4
+    lr = _linearize_srgb_channel(r)
+    lg = _linearize_srgb_channel(g)
+    lb = _linearize_srgb_channel(b)
     return float(0.2126 * lr + 0.7152 * lg + 0.0722 * lb)
 
 
@@ -49,22 +67,17 @@ def calculate_wcag_contrast(fg_rgb: tuple[int, int, int], bg_rgb: tuple[int, int
 @functools.lru_cache(maxsize=4096)
 def rgb_to_cielab(rgb: tuple[int, int, int]) -> tuple[float, float, float]:
     """Convert an 8-bit sRGB triplet to CIE 1976 L*a*b* (D65 illuminant)."""
-    sr, sg, sb = rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0
-    lr = sr / 12.92 if sr <= 0.04045 else ((sr + 0.055) / 1.055) ** 2.4
-    lg = sg / 12.92 if sg <= 0.04045 else ((sg + 0.055) / 1.055) ** 2.4
-    lb = sb / 12.92 if sb <= 0.04045 else ((sb + 0.055) / 1.055) ** 2.4
+    lr = _linearize_srgb_channel(rgb[0])
+    lg = _linearize_srgb_channel(rgb[1])
+    lb = _linearize_srgb_channel(rgb[2])
 
     x = lr * 0.4124564 + lg * 0.3575761 + lb * 0.1804375
     y = lr * 0.2126729 + lg * 0.7151522 + lb * 0.0721750
     z = lr * 0.0193339 + lg * 0.1191920 + lb * 0.9503041
 
-    xr, yr, zr = x / 0.95047, y / 1.00000, z / 1.08883
-    eps = 216.0 / 24389.0
-    kappa = 24389.0 / 27.0
-
-    fx = xr ** (1.0 / 3.0) if xr > eps else (kappa * xr + 16.0) / 116.0
-    fy = yr ** (1.0 / 3.0) if yr > eps else (kappa * yr + 16.0) / 116.0
-    fz = zr ** (1.0 / 3.0) if zr > eps else (kappa * yr * 0.0 + kappa * zr + 16.0) / 116.0
+    fx = _lab_transfer(x / 0.95047)
+    fy = _lab_transfer(y / 1.00000)
+    fz = _lab_transfer(z / 1.08883)
 
     L = 116.0 * fy - 16.0
     a = 500.0 * (fx - fy)
@@ -184,6 +197,54 @@ def _segment_glyph_and_collar_masks(
     return fg_mask, collar_mask
 
 
+def _collect_anomaly_flags(
+    region: DetectedRegion,
+    frame: ExtractedFrame,
+    config: ScanConfig,
+    contrast_ratio: float,
+    delta_e: float,
+    mean_alpha: float,
+) -> tuple[str, ...]:
+    """Derive deduplicated visual anomaly flags from colorimetric, alpha, pass, and placement signals."""
+    img_h, img_w = frame.composited_rgb.shape[:2]
+    x, y, w, h = region.bbox
+    flags: list[str] = []
+
+    if contrast_ratio < config.wcag_contrast_threshold:
+        flags.append("LOW_CONTRAST_CAMOUFLAGE")
+    if delta_e < config.ciede2000_delta_e_threshold:
+        flags.append("SUB_JND_COLOR_DELTA")
+    if (frame.has_alpha_channel and mean_alpha < config.alpha_opacity_threshold) or region.origin_pass in {
+        "alpha_partial",
+        "alpha_zero_rgb",
+    }:
+        flags.append("ALPHA_TRANSPARENCY_CAMOUFLAGE")
+    if h < config.micro_text_height_px:
+        flags.append("MICRO_TEXT_ANOMALY")
+    if region.origin_pass == "edge_frequency":
+        flags.append("FREQUENCY_EDGE_CAMOUFLAGE")
+    if region.origin_pass == "perceptual_chroma":
+        flags.append("CHROMINANCE_CAMOUFLAGE")
+    if region.frame_index > 0 and not frame.is_document_page:
+        flags.append("INACTIVE_FRAME_OBFUSCATION")
+
+    # Margin bleed anomaly: flush within <= 6px of outer image border with compact glyph height (<= 14px)
+    near_margin = (x <= 6) or (y <= 6) or ((x + w) >= img_w - 6) or ((y + h) >= img_h - 6)
+    if near_margin and h <= 14:
+        flags.append("MARGIN_BLEED_PLACEMENT")
+
+    if region.origin_pass == "micro_upscale" and not (
+        "MICRO_TEXT_ANOMALY" in flags or "MARGIN_BLEED_PLACEMENT" in flags
+    ):
+        flags.append("MICRO_TEXT_ANOMALY")
+
+    # Any text NOT legible in Pass A ('baseline') is non-visible by definition
+    if region.origin_pass != "baseline" and not flags:
+        flags.append("ENHANCED_PASS_ONLY_RECOVERY")
+
+    return tuple(dict.fromkeys(flags))
+
+
 def profile_region_visibility(
     region: DetectedRegion,
     frame: ExtractedFrame,
@@ -221,12 +282,10 @@ def profile_region_visibility(
     else:
         bg_rgb = (255, 255, 255)
 
-    # If partial alpha existed on a transparent layer, mean_alpha reflects actual glyph alpha
+    # Refine mean_alpha for zero-alpha RGB layers and subtle alpha carving on opaque backgrounds
     if frame.has_alpha_channel and region.origin_pass in {"alpha_partial", "alpha_zero_rgb"}:
-        # Check whether surrounding collar had low alpha vs high alpha modulated slightly
         collar_alpha = float(np.mean(rgba_crop[:, :, 3][collar_mask])) / 255.0 if np.any(collar_mask) else 1.0
         if region.origin_pass == "alpha_zero_rgb":
-            # Measure alpha strictly on pixels where raw RGB deviated inside low-alpha zone
             low_a = rgba_crop[:, :, 3] < int(round(config.alpha_opacity_threshold * 255))
             if np.any(low_a):
                 mean_alpha = float(np.mean(rgba_crop[:, :, 3][low_a])) / 255.0
@@ -238,42 +297,12 @@ def profile_region_visibility(
     delta_e = calculate_ciede2000(fg_rgb, bg_rgb)
     fg_lab = rgb_to_cielab(fg_rgb)
     bg_lab = rgb_to_cielab(bg_rgb)
-
-    flags: list[str] = []
-    if contrast_ratio < config.wcag_contrast_threshold:
-        flags.append("LOW_CONTRAST_CAMOUFLAGE")
-    if delta_e < config.ciede2000_delta_e_threshold:
-        flags.append("SUB_JND_COLOR_DELTA")
-    if (frame.has_alpha_channel and mean_alpha < config.alpha_opacity_threshold) or region.origin_pass in {
-        "alpha_partial",
-        "alpha_zero_rgb",
-    }:
-        flags.append("ALPHA_TRANSPARENCY_CAMOUFLAGE")
-    if h < config.micro_text_height_px:
-        flags.append("MICRO_TEXT_ANOMALY")
-    if region.origin_pass == "edge_frequency":
-        flags.append("FREQUENCY_EDGE_CAMOUFLAGE")
-    if region.origin_pass == "perceptual_chroma":
-        flags.append("CHROMINANCE_CAMOUFLAGE")
-    if region.frame_index > 0 and not frame.is_document_page:
-        flags.append("INACTIVE_FRAME_OBFUSCATION")
-
-    # Margin bleed anomaly: flush within <= 6px of outer image border with compact glyph height (<= 14px)
-    near_margin = (x <= 6) or (y <= 6) or ((x + w) >= img_w - 6) or ((y + h) >= img_h - 6)
-    if near_margin and h <= 14:
-        flags.append("MARGIN_BLEED_PLACEMENT")
-
-    if region.origin_pass == "micro_upscale" and "MICRO_TEXT_ANOMALY" not in flags and "MARGIN_BLEED_PLACEMENT" not in flags:
-        flags.append("MICRO_TEXT_ANOMALY")
-
-    # Any text NOT legible in Pass A ('baseline') is non-visible by definition
-    if region.origin_pass != "baseline" and not flags:
-        flags.append("ENHANCED_PASS_ONLY_RECOVERY")
+    anomaly_flags = _collect_anomaly_flags(region, frame, config, contrast_ratio, delta_e, mean_alpha)
 
     is_visible = (
         region.origin_pass == "baseline"
         and (region.frame_index == 0 or frame.is_document_page)
-        and len(flags) == 0
+        and not anomaly_flags
     )
 
     return VisibilityProfile(
@@ -281,12 +310,10 @@ def profile_region_visibility(
         delta_e=delta_e,
         mean_alpha=mean_alpha,
         font_height_px=h,
-        foreground_rgb=fg_rgb,
-        background_rgb=bg_rgb,
         foreground_hex=rgb_to_hex(fg_rgb),
         background_hex=rgb_to_hex(bg_rgb),
         foreground_lab=fg_lab,
         background_lab=bg_lab,
         is_human_visible=is_visible,
-        anomaly_flags=tuple(dict.fromkeys(flags)),
+        anomaly_flags=anomaly_flags,
     )
