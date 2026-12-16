@@ -13,20 +13,8 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-# Kept stdlib-local so non-image tool calls exit in milliseconds without importing cv2/PIL/numpy.
-_IMAGE_EXTENSIONS: frozenset[str] = frozenset({
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".webp",
-    ".bmp",
-    ".gif",
-    ".tif",
-    ".tiff",
-    ".pbm",
-    ".pgm",
-    ".ppm",
-})
+# pixel_guard.__init__ is lazy and pixel_guard.config is stdlib-only, keeping non-image hook calls fast.
+from pixel_guard.config import SUPPORTED_IMAGE_EXTENSIONS as _IMAGE_EXTENSIONS  # noqa: E402
 
 _GATED_TOOLS: frozenset[str] = frozenset({"view_file", "read_file", "read", "open_file"})
 

@@ -76,56 +76,54 @@ def resolve_tesseract_binary(config: ScanConfig) -> str | None:
     return shutil.which("tesseract")
 
 
+def _parse_tsv_row(cols: list[str], min_conf: float) -> _WordToken | None:
+    if len(cols) < 12:
+        return None
+    try:
+        if int(cols[0]) != 5:
+            return None
+        conf_raw = float(cols[10])
+        if conf_raw < 0:
+            return None
+        word = cols[11].strip()
+        if not word:
+            return None
+        conf = conf_raw / 100.0
+        if conf < min_conf:
+            # Non-dictionary encoded tokens (Base64/Hex/URL) receive low LSTM
+            # language-model confidence in Tesseract 5.x even when characters are exact.
+            if not (conf >= 0.10 and len(word) >= 16 and _ENCODED_CANDIDATE_RE.fullmatch(word)):
+                return None
+        if not _ALNUM_RE.search(word):
+            return None
+        w, h = int(cols[8]), int(cols[9])
+        if w <= 0 or h <= 0:
+            return None
+        return _WordToken(
+            text=word,
+            x=int(cols[6]),
+            y=int(cols[7]),
+            w=w,
+            h=h,
+            conf=conf,
+            block_num=int(cols[2]),
+            par_num=int(cols[3]),
+            line_num=int(cols[4]),
+        )
+    except ValueError:
+        return None
+
+
 def _parse_tesseract_tsv(tsv_text: str, min_conf: float) -> list[_WordToken]:
     """Parse standard Tesseract TSV output into filtered word tokens."""
-    tokens: list[_WordToken] = []
     lines = tsv_text.splitlines()
     if len(lines) <= 1:
-        return tokens
-
+        return []
+    tokens: list[_WordToken] = []
     for row in lines[1:]:
-        cols = row.split("\t")
-        if len(cols) < 12:
-            continue
-        try:
-            level = int(cols[0])
-            if level != 5:
-                continue
-            conf_raw = float(cols[10])
-            if conf_raw < 0:
-                continue
-            word = cols[11].strip()
-            if not word:
-                continue
-            conf = conf_raw / 100.0
-            if conf < min_conf:
-                # Non-dictionary encoded tokens (Base64/Hex/URL) receive low LSTM
-                # language-model confidence in Tesseract 5.x even when characters are exact.
-                if not (conf >= 0.10 and len(word) >= 16 and _ENCODED_CANDIDATE_RE.fullmatch(word)):
-                    continue
-            if not _ALNUM_RE.search(word):
-                continue
-            x = int(cols[6])
-            y = int(cols[7])
-            w = int(cols[8])
-            h = int(cols[9])
-            if w <= 0 or h <= 0:
-                continue
-            tokens.append(
-                _WordToken(
-                    text=word,
-                    x=x,
-                    y=y,
-                    w=w,
-                    h=h,
-                    conf=conf,
-                    block_num=int(cols[2]),
-                    par_num=int(cols[3]),
-                    line_num=int(cols[4]),
-                )
-            )
-        except ValueError:
-            continue
+        token = _parse_tsv_row(row.split("\t"), min_conf)
+        if token is not None:
+            tokens.append(token)
     return tokens
 
 
@@ -172,7 +170,7 @@ def _write_temp_pgm(image: np.ndarray, tmp_dir: str, label: str) -> Path:
     if not ok:
         raise PixelGuardError(f"Failed to encode temporary OCR input image for {label}")
     try:
-        tmp_pgm.write_bytes(encoded.tobytes())
+        tmp_pgm.write_bytes(memoryview(encoded))
     except OSError as exc:
         raise PixelGuardError(f"Failed to write temporary OCR input image: {exc}") from exc
     return tmp_pgm
@@ -182,20 +180,6 @@ def _tesseract_env_for_image(image: np.ndarray) -> dict[str, str]:
     tess_env = os.environ.copy()
     tess_env["OMP_THREAD_LIMIT"] = "2" if (image.shape[0] * image.shape[1]) >= 600_000 else "1"
     return tess_env
-
-
-def _run_tesseract_on_array(
-    image: np.ndarray,
-    psm: int,
-    tesseract_bin: str,
-    min_conf: float,
-    timeout_s: float = 10.0,
-) -> list[_WordToken]:
-    """Execute local Tesseract OCR on a single grayscale uint8 array with bounded OpenMP threads."""
-    tess_env = _tesseract_env_for_image(image)
-    with tempfile.TemporaryDirectory(prefix="pixel_guard_ocr_") as tmp_dir:
-        tmp_pgm = _write_temp_pgm(image, tmp_dir, f"psm={psm}")
-        return _exec_tesseract_file(tmp_pgm, image.shape, psm, tesseract_bin, min_conf, timeout_s, tess_env)
 
 
 def _group_tokens_into_lines(tokens: list[_WordToken]) -> list[tuple[str, tuple[int, int, int, int], float]]:
@@ -236,20 +220,22 @@ def _group_tokens_into_lines(tokens: list[_WordToken]) -> list[tuple[str, tuple[
     return merged_lines
 
 
-def _bbox_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
-    """Compute spatial Intersection-over-Union (IoU) between two (x, y, w, h) boxes."""
+def _bbox_intersection_area(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
     ax1, ay1, aw, ah = a
     bx1, by1, bw, bh = b
-    ax2, ay2 = ax1 + aw, ay1 + ah
-    bx2, by2 = bx1 + bw, by1 + bh
-
     ix1, iy1 = max(ax1, bx1), max(ay1, by1)
-    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    ix2, iy2 = min(ax1 + aw, bx1 + bw), min(ay1 + ah, by1 + bh)
     if ix2 <= ix1 or iy2 <= iy1:
         return 0.0
+    return float((ix2 - ix1) * (iy2 - iy1))
 
-    inter = float((ix2 - ix1) * (iy2 - iy1))
-    union = float(aw * ah + bw * bh) - inter
+
+def _bbox_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    """Compute spatial Intersection-over-Union (IoU) between two (x, y, w, h) boxes."""
+    inter = _bbox_intersection_area(a, b)
+    if inter <= 0.0:
+        return 0.0
+    union = float(a[2] * a[3] + b[2] * b[3]) - inter
     return inter / union if union > 0 else 0.0
 
 
@@ -287,13 +273,8 @@ def _normalize_text(text: str) -> str:
 
 def _candidate_containment_ratio(container: tuple[int, int, int, int], inner: tuple[int, int, int, int]) -> float:
     """Fraction of 'inner' bounding box area covered by 'container'."""
-    ax1, ay1, aw, ah = container
-    bx1, by1, bw, bh = inner
-    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
-    ix2, iy2 = min(ax1 + aw, bx1 + bw), min(ay1 + ah, by1 + bh)
-    if ix2 <= ix1 or iy2 <= iy1:
-        return 0.0
-    return float((ix2 - ix1) * (iy2 - iy1)) / float(max(1, bw * bh))
+    inter = _bbox_intersection_area(container, inner)
+    return inter / float(max(1, inner[2] * inner[3])) if inter > 0.0 else 0.0
 
 
 def _is_duplicate_region(existing: DetectedRegion, candidate: DetectedRegion) -> bool:
@@ -406,11 +387,10 @@ def _run_easyocr_fallback(
     passes: list[PassImage],
     native_dims: tuple[int, int],
     min_conf: float,
-    frame_dims: dict[int, tuple[int, int]] | None = None,
+    dims_map: dict[int, tuple[int, int]],
 ) -> list[list[DetectedRegion]]:
     """Optional offline EasyOCR fallback when Tesseract binary is unavailable."""
     reader = _get_easyocr_reader()
-    dims_map = frame_dims or {}
     all_results: list[list[DetectedRegion]] = []
 
     for pass_item in passes:
@@ -446,7 +426,7 @@ def _execute_ocr_passes(
 ) -> list[list[DetectedRegion]]:
     """Dispatch pass OCR execution to configured local backend with fail-closed resolution."""
     if config.ocr_backend == "easyocr":
-        return _run_easyocr_fallback(passes, native_dims, config.ocr_min_confidence, frame_dims=dims_map)
+        return _run_easyocr_fallback(passes, native_dims, config.ocr_min_confidence, dims_map)
 
     tesseract_bin = resolve_tesseract_binary(config)
     if tesseract_bin is None:
@@ -455,34 +435,23 @@ def _execute_ocr_passes(
                 "Local OCR backend 'tesseract' was explicitly requested, "
                 "but 'tesseract' binary was not found on PATH."
             )
-        return _run_easyocr_fallback(passes, native_dims, config.ocr_min_confidence, frame_dims=dims_map)
+        return _run_easyocr_fallback(passes, native_dims, config.ocr_min_confidence, dims_map)
+
+    def _run_pass(p: PassImage) -> list[DetectedRegion]:
+        return _ocr_single_pass(
+            p,
+            tesseract_bin,
+            config.ocr_min_confidence,
+            dims_map.get(p.frame_index, native_dims),
+            config.ocr_pass_timeout_s,
+        )
 
     max_workers = min(config.ocr_workers, len(passes))
     if max_workers <= 1:
-        return [
-            _ocr_single_pass(
-                p,
-                tesseract_bin,
-                config.ocr_min_confidence,
-                dims_map.get(p.frame_index, native_dims),
-                config.ocr_pass_timeout_s,
-            )
-            for p in passes
-        ]
+        return [_run_pass(p) for p in passes]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = [
-            pool.submit(
-                _ocr_single_pass,
-                p,
-                tesseract_bin,
-                config.ocr_min_confidence,
-                dims_map.get(p.frame_index, native_dims),
-                config.ocr_pass_timeout_s,
-            )
-            for p in passes
-        ]
-        return [f.result() for f in futures]
+        return list(pool.map(_run_pass, passes))
 
 
 def _deduplicate_regions(
@@ -499,12 +468,10 @@ def _deduplicate_regions(
     for pass_item, region_list in ordered_pairs:
         frame_regions = per_frame.setdefault(pass_item.frame_index, [])
         for candidate in region_list:
-            matched_idx: int | None = None
-            for idx, existing in enumerate(frame_regions):
-                if _is_duplicate_region(existing, candidate):
-                    matched_idx = idx
-                    break
-
+            matched_idx = next(
+                (idx for idx, existing in enumerate(frame_regions) if _is_duplicate_region(existing, candidate)),
+                None,
+            )
             if matched_idx is None:
                 frame_regions.append(candidate)
                 continue

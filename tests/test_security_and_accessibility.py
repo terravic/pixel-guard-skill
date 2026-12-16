@@ -362,7 +362,7 @@ def test_dashboard_wcag_22_aa_contrast_semantics_csp_and_zero_external_assets(
     assert "alert(1)" not in html
     assert '"http://127.0.0.1:18765"' in html
 
-    # 2. Zero external web font or CDN references and zero decorative theme SVG icons
+    # 2. Zero external web font or CDN references and accessible icon-only 3-way theme selector
     for forbidden_external in (
         "fonts.googleapis.com",
         "fonts.gstatic.com",
@@ -371,9 +371,16 @@ def test_dashboard_wcag_22_aa_contrast_semantics_csp_and_zero_external_assets(
         "unpkg.com",
     ):
         assert forbidden_external not in html
-    theme_match = re.search(r'<div class="theme-selector".*?</div>', html, re.DOTALL)
-    assert theme_match is not None
-    assert "<svg" not in theme_match.group(0)
+    from tests.conftest import parse_theme_selector
+
+    theme = parse_theme_selector(html)
+    assert theme["found"]
+    assert theme["text"] == ""
+    assert len(theme["buttons"]) == 3
+    assert all(
+        len(btn["svgs"]) == 1 and btn["svgs"][0].get("aria-hidden") == "true"
+        for btn in theme["buttons"]
+    )
 
     # 3. Strict meta CSP, semantic HTML landmarks, focus indicators, live regions, and text state cues
     for required_markup in (
@@ -677,8 +684,8 @@ def test_ocr_engine_fails_closed_on_errors_timeouts_and_keeps_base64_tokens(
     from pixel_guard.config import OCREngineUnavailableError, PixelGuardError
     from pixel_guard.models import PassImage
     from pixel_guard.ocr_engine import (
+        _ocr_single_pass,
         _parse_tesseract_tsv,
-        _run_tesseract_on_array,
         resolve_tesseract_binary,
         run_multipass_ocr,
     )
@@ -705,24 +712,24 @@ def test_ocr_engine_fails_closed_on_errors_timeouts_and_keeps_base64_tokens(
 
     # 3. Non-zero Tesseract exit and timeout raise PixelGuardError (never fail open as [])
     dummy = np.full((32, 64), 255, dtype=np.uint8)
+    sample_pass = PassImage("baseline", "Pass A", 0, dummy, 1.0)
     monkeypatch.setattr(
         sp,
         "run",
         lambda *a, **kw: sp.CompletedProcess(args=["tesseract"], returncode=1, stdout="", stderr="tessdata error"),
     )
     with pytest.raises(PixelGuardError, match="rc=1"):
-        _run_tesseract_on_array(dummy, psm=6, tesseract_bin="tesseract", min_conf=0.32)
+        _ocr_single_pass(sample_pass, tesseract_bin="tesseract", min_conf=0.32, native_dims=(64, 32))
 
     def _raise_timeout(*a: object, **kw: object) -> object:
         raise sp.TimeoutExpired(cmd="tesseract", timeout=1.0)
 
     monkeypatch.setattr(sp, "run", _raise_timeout)
     with pytest.raises(PixelGuardError, match="timed out"):
-        _run_tesseract_on_array(dummy, psm=6, tesseract_bin="tesseract", min_conf=0.32, timeout_s=1.0)
+        _ocr_single_pass(sample_pass, tesseract_bin="tesseract", min_conf=0.32, native_dims=(64, 32), timeout_s=1.0)
 
     # 4. Explicit ocr_backend="tesseract" with no binary raises OCREngineUnavailableError (no EasyOCR fallback)
     monkeypatch.setattr("pixel_guard.ocr_engine.resolve_tesseract_binary", lambda cfg: None)
-    sample_pass = PassImage("baseline", "Pass A", "RGB", 0, dummy, 1.0)
     with pytest.raises(OCREngineUnavailableError):
         run_multipass_ocr([sample_pass], (64, 32), ScanConfig(ocr_backend="tesseract"))
 

@@ -363,26 +363,44 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       border: none;
       border-right: 1px solid var(--control-border-aa);
       color: var(--text-secondary);
-      font-family: var(--font-ui);
-      font-size: 12px;
-      font-weight: 500;
-      padding: 5px 11px;
+      padding: 6px 9px;
+      line-height: 1;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       cursor: pointer;
     }
 
+    .theme-btn svg {
+      display: block;
+      width: 15px;
+      height: 15px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
     .theme-btn:last-child {
       border-right: none;
     }
 
-    .theme-btn.active {
-      background-color: var(--bg-surface);
+    .theme-btn:hover {
       color: var(--text-primary);
-      font-weight: 600;
-      text-decoration: underline;
-      text-underline-offset: 3px;
+    }
+
+    .theme-btn.active {
+      background-color: var(--btn-teal-bg-aa);
+      color: #FFFFFF;
+    }
+
+    .theme-btn:focus-visible {
+      outline-offset: -2px;
+    }
+
+    .theme-btn.active:focus-visible {
+      outline-color: #FFFFFF;
     }
 
     .bento-workspace {
@@ -668,7 +686,6 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .risk-CRITICAL { color: var(--text-rose-aa); }
     .risk-HIGH     { color: var(--text-amber-aa); }
     .risk-MEDIUM   { color: var(--text-indigo-aa); }
-    .risk-CLEAN    { color: var(--text-emerald-aa); }
 
     .selected-tag {
       display: inline-block;
@@ -734,10 +751,24 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     </div>
     <nav class="nav-controls" aria-label="Dashboard Status and Theme Controls">
       <span class="status-pill" id="hdr-status" data-status="PASSED" aria-live="polite">PASSED</span>
-      <div class="theme-selector" role="group" aria-label="Appearance Theme Selector">
-        <button type="button" id="theme-btn-light" class="theme-btn" title="Light Theme" aria-label="Light Theme" data-theme-mode="light" aria-pressed="false">Light</button>
-        <button type="button" id="theme-btn-dark" class="theme-btn" title="Dark Theme" aria-label="Dark Theme" data-theme-mode="dark" aria-pressed="false">Dark</button>
-        <button type="button" id="theme-btn-system" class="theme-btn active" title="System Theme" aria-label="System Theme" data-theme-mode="system" aria-pressed="true">System</button>
+      <div class="theme-selector" role="group" aria-label="Color theme">
+        <button type="button" id="theme-btn-light" class="theme-btn" title="Light theme" aria-label="Light theme" data-theme-mode="light" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+        </button>
+        <button type="button" id="theme-btn-dark" class="theme-btn" title="Dark theme" aria-label="Dark theme" data-theme-mode="dark" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <button type="button" id="theme-btn-system" class="theme-btn active" title="System theme" aria-label="System theme" data-theme-mode="system" aria-pressed="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+            <path d="M8 21h8M12 17v4"></path>
+          </svg>
+        </button>
       </div>
     </nav>
   </header>
@@ -884,9 +915,10 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   <script id="pixel-guard-app-script">
     (function () {
       const STORAGE_KEY = "pixel_guard_theme_mode";
+      const THEME_MODES = ["light", "dark", "system"];
       const EMBEDDED_STUDIO_URL = __PIXEL_GUARD_STUDIO_URL__;
       const STUDIO_TOKEN = __PIXEL_GUARD_STUDIO_TOKEN__;
-      const ALLOWED_RISKS = { CRITICAL: true, HIGH: true, MEDIUM: true, CLEAN: true };
+      const ALLOWED_RISKS = { CRITICAL: true, HIGH: true, MEDIUM: true };
       const PALETTE = {
         teal: "#0D9488",
         amber: "#D97706",
@@ -998,23 +1030,24 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       function applyTheme(mode) {
-        state.themeMode = mode;
+        const normalized = THEME_MODES.indexOf(mode) !== -1 ? mode : "system";
+        state.themeMode = normalized;
         try {
-          localStorage.setItem(STORAGE_KEY, mode);
+          localStorage.setItem(STORAGE_KEY, normalized);
         } catch (_) {}
-        state.activeTheme = resolveEffectiveTheme(mode);
+        state.activeTheme = resolveEffectiveTheme(normalized);
         document.documentElement.setAttribute("data-theme", state.activeTheme);
 
-        ["light", "dark", "system"].forEach(function (m) {
+        THEME_MODES.forEach(function (m) {
           const btn = document.getElementById("theme-btn-" + m);
           if (!btn) return;
-          const isSelected = (m === mode);
+          const isSelected = (m === normalized);
           btn.classList.toggle("active", isSelected);
           btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
         });
       }
 
-      ["light", "dark", "system"].forEach(function (m) {
+      THEME_MODES.forEach(function (m) {
         const btn = document.getElementById("theme-btn-" + m);
         if (btn) {
           btn.addEventListener("click", function () {
@@ -1056,12 +1089,8 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         renderInspectedImageAndBoxes();
       }
 
-      function renderSummaryAndTables() {
-        const r = state.report;
-        const frames = getPreviewFrames(r);
-        const isMultiPage = frames.length > 1 || (r.frames_total && r.frames_total > 1);
+      function renderSummaryHeader(r) {
         const unitLabel = r.format === "TIFF" ? "Pages inspected: " : "Frames inspected: ";
-
         const pill = document.getElementById("hdr-status");
         pill.textContent = r.scan_status;
         pill.setAttribute("data-status", r.scan_status);
@@ -1075,67 +1104,77 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         document.getElementById("val-quarantined").textContent = String(safeNum(r.quarantined_count));
         document.getElementById("val-latency").textContent = safeNum(r.elapsed_ms).toFixed(1) + " ms";
         document.getElementById("val-total-sub").textContent = safeNum(r.total_regions_found) + " total text item(s)";
+      }
 
+      function renderSection1Table(r, isMultiPage) {
         const sec1Box = document.getElementById("sec1-text-box");
         const sec1Body = document.getElementById("sec1-tbody");
         if (r.section_1_visible_text.length === 0) {
           sec1Box.textContent = "[No verified human-visible safe text detected]";
           sec1Body.innerHTML = "<tr><td colspan=\"5\">Zero human-visible clean regions recorded.</td></tr>";
-        } else {
-          sec1Box.textContent = r.section_1_visible_text.map(function (item) {
-            const pfx = isMultiPage ? "[Page " + (safeNum(item.frame_index) + 1) + "] " : "";
-            return pfx + item.text;
-          }).join("\n");
-          sec1Body.innerHTML = r.section_1_visible_text.map(function (item, idx) {
-            const fIdx = safeNum(item.frame_index);
-            const pageSuffix = isMultiPage ? " (P" + (fIdx + 1) + ")" : "";
-            const bboxSafe = Array.isArray(item.bbox) ? item.bbox.map(function (n) { return safeNum(n); }).join(", ") : "0, 0, 0, 0";
-            const interactiveAttrs = isMultiPage
-              ? " tabindex=\"0\" role=\"button\" style=\"cursor:pointer;\""
-              : "";
-            return "<tr data-jump-frame=\"" + fIdx + "\"" + interactiveAttrs + ">" +
-              "<td>V" + (idx + 1) + pageSuffix + "</td>" +
-              "<td>[" + bboxSafe + "]</td>" +
-              "<td>" + safeNum(item.contrast_ratio).toFixed(2) + ":1</td>" +
-              "<td>" + safeNum(item.delta_e).toFixed(1) + "</td>" +
-              "<td>" + escapeHtml(item.foreground_hex) + " / " + escapeHtml(item.background_hex) + "</td>" +
-              "</tr>";
-          }).join("");
+          return;
         }
+        sec1Box.textContent = r.section_1_visible_text.map(function (item) {
+          const pfx = isMultiPage ? "[Page " + (safeNum(item.frame_index) + 1) + "] " : "";
+          return pfx + item.text;
+        }).join("\n");
+        sec1Body.innerHTML = r.section_1_visible_text.map(function (item, idx) {
+          const fIdx = safeNum(item.frame_index);
+          const pageSuffix = isMultiPage ? " (P" + (fIdx + 1) + ")" : "";
+          const bboxSafe = Array.isArray(item.bbox) ? item.bbox.map(function (n) { return safeNum(n); }).join(", ") : "0, 0, 0, 0";
+          const interactiveAttrs = isMultiPage ? " tabindex=\"0\" role=\"button\" style=\"cursor:pointer;\"" : "";
+          return "<tr data-jump-frame=\"" + fIdx + "\"" + interactiveAttrs + ">" +
+            "<td>V" + (idx + 1) + pageSuffix + "</td>" +
+            "<td>[" + bboxSafe + "]</td>" +
+            "<td>" + safeNum(item.contrast_ratio).toFixed(2) + ":1</td>" +
+            "<td>" + safeNum(item.delta_e).toFixed(1) + "</td>" +
+            "<td>" + escapeHtml(item.foreground_hex) + " / " + escapeHtml(item.background_hex) + "</td>" +
+            "</tr>";
+        }).join("");
+      }
 
+      function renderSection2Table(r, isMultiPage) {
         const sec2Meta = document.getElementById("sec2-summary-meta");
         const sec2Body = document.getElementById("sec2-tbody");
         sec2Meta.textContent = r.section_2_quarantined_items.length + " item(s) isolated";
         if (r.section_2_quarantined_items.length === 0) {
           sec2Body.innerHTML = "<tr><td colspan=\"6\">No hidden, camouflaged, or prompt-injection payloads detected.</td></tr>";
-        } else {
-          sec2Body.innerHTML = r.section_2_quarantined_items.map(function (item) {
-            const itemId = safeNum(item.item_id);
-            const risk = safeRiskLevel(item.risk_level);
-            const metricsParts = [];
-            if (typeof item.contrast_ratio === "number") metricsParts.push("CR " + item.contrast_ratio.toFixed(2) + ":1");
-            if (typeof item.delta_e === "number") metricsParts.push("dE " + item.delta_e.toFixed(1));
-            if (typeof item.font_height_px === "number") metricsParts.push("H " + safeNum(item.font_height_px) + "px");
-            if (typeof item.mean_alpha === "number" && item.mean_alpha < 0.999) metricsParts.push("Alpha " + item.mean_alpha.toFixed(2));
-            const fIdx = safeNum(item.frame_index);
-            const pageSuffix = (isMultiPage && item.bbox) ? " (P" + (fIdx + 1) + ")" : "";
-            const isSelected = state.selectedQuarantineId === itemId;
-            const rowCls = isSelected ? " class=\"highlighted-row\" aria-selected=\"true\"" : "";
-            const selectedBadge = isSelected ? "<span class=\"selected-tag\">[SELECTED]</span>" : "";
-            const interactiveAttrs = item.bbox
-              ? " tabindex=\"0\" role=\"button\" style=\"cursor:pointer;\""
-              : "";
-            const flagsList = Array.isArray(item.security_flags) ? item.security_flags.join(", ") : "";
-            return "<tr id=\"quar-row-" + itemId + "\" data-jump-frame=\"" + fIdx + "\" data-quar-row-id=\"" + itemId + "\"" + rowCls + interactiveAttrs + ">" +
-              "<td><strong>#" + itemId + pageSuffix + "</strong>" + selectedBadge + "</td>" +
-              "<td><span class=\"risk-badge risk-" + risk + "\">[" + risk + "]</span></td>" +
-              "<td>" + escapeHtml(item.detection_method) + "</td>" +
-              "<td>" + escapeHtml(metricsParts.join(" | ") || "Metadata Container") + "</td>" +
-              "<td>" + escapeHtml(flagsList) + "</td>" +
-              "<td>" + escapeHtml(item.text) + "</td>" +
-              "</tr>";
-          }).join("");
+          return;
         }
+        sec2Body.innerHTML = r.section_2_quarantined_items.map(function (item) {
+          const itemId = safeNum(item.item_id);
+          const risk = safeRiskLevel(item.risk_level);
+          const metricsParts = [];
+          if (typeof item.contrast_ratio === "number") metricsParts.push("CR " + item.contrast_ratio.toFixed(2) + ":1");
+          if (typeof item.delta_e === "number") metricsParts.push("dE " + item.delta_e.toFixed(1));
+          if (typeof item.font_height_px === "number") metricsParts.push("H " + safeNum(item.font_height_px) + "px");
+          if (typeof item.mean_alpha === "number" && item.mean_alpha < 0.999) metricsParts.push("Alpha " + item.mean_alpha.toFixed(2));
+          const fIdx = safeNum(item.frame_index);
+          const pageSuffix = (isMultiPage && item.bbox) ? " (P" + (fIdx + 1) + ")" : "";
+          const isSelected = state.selectedQuarantineId === itemId;
+          const rowCls = isSelected ? " class=\"highlighted-row\" aria-selected=\"true\"" : "";
+          const selectedBadge = isSelected ? "<span class=\"selected-tag\">[SELECTED]</span>" : "";
+          const interactiveAttrs = item.bbox ? " tabindex=\"0\" role=\"button\" style=\"cursor:pointer;\"" : "";
+          const flagsList = Array.isArray(item.security_flags) ? item.security_flags.join(", ") : "";
+          return "<tr id=\"quar-row-" + itemId + "\" data-jump-frame=\"" + fIdx + "\" data-quar-row-id=\"" + itemId + "\"" + rowCls + interactiveAttrs + ">" +
+            "<td><strong>#" + itemId + pageSuffix + "</strong>" + selectedBadge + "</td>" +
+            "<td><span class=\"risk-badge risk-" + risk + "\">[" + risk + "]</span></td>" +
+            "<td>" + escapeHtml(item.detection_method) + "</td>" +
+            "<td>" + escapeHtml(metricsParts.join(" | ") || "Metadata Container") + "</td>" +
+            "<td>" + escapeHtml(flagsList) + "</td>" +
+            "<td>" + escapeHtml(item.text) + "</td>" +
+            "</tr>";
+        }).join("");
+      }
+
+      function renderSummaryAndTables() {
+        const r = state.report;
+        const frames = getPreviewFrames(r);
+        const isMultiPage = frames.length > 1 || (r.frames_total && r.frames_total > 1);
+
+        renderSummaryHeader(r);
+        renderSection1Table(r, isMultiPage);
+        renderSection2Table(r, isMultiPage);
 
         Array.prototype.forEach.call(document.querySelectorAll("tr[data-jump-frame]"), function (tr) {
           tr.addEventListener("click", function () {
@@ -1150,41 +1189,140 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
       }
 
+      function updatePageNavigation(pageIdx, totalPages) {
+        const pageNavGroup = document.getElementById("page-nav-group");
+        const pagePrevBtn = document.getElementById("page-prev-btn");
+        const pageNextBtn = document.getElementById("page-next-btn");
+        const pageLabelEl = document.getElementById("page-indicator-label");
+        if (pageLabelEl) pageLabelEl.textContent = "Page " + (pageIdx + 1) + " of " + totalPages;
+        if (pagePrevBtn) pagePrevBtn.disabled = (pageIdx <= 0);
+        if (pageNextBtn) pageNextBtn.disabled = (pageIdx >= totalPages - 1);
+        if (pageNavGroup) pageNavGroup.classList.toggle("has-multipage", totalPages > 1);
+      }
+
+      function updateImageHint(r, pageIdx, totalPages) {
+        const hintEl = document.getElementById("reveal-hint-label");
+        if (!hintEl) return;
+        const otherFlaggedPages = [];
+        if (totalPages > 1) {
+          r.section_2_quarantined_items.forEach(function (q) {
+            const qf = safeNum(q.frame_index);
+            if (q.bbox && qf !== pageIdx && otherFlaggedPages.indexOf(qf + 1) === -1) {
+              otherFlaggedPages.push(qf + 1);
+            }
+          });
+        }
+        if (state.imageViewMode === "reveal") {
+          hintEl.textContent = totalPages > 1
+            ? "Showing Enhanced Reveal for Page " + (pageIdx + 1) + " of " + totalPages
+            : "Showing Enhanced Reveal (contrast, chroma & alpha amplified)";
+        } else if (otherFlaggedPages.length > 0) {
+          hintEl.textContent = "Quarantined finding on Page " + otherFlaggedPages.join(", ") + " -- use < > page arrows to inspect";
+        } else if (totalPages > 1) {
+          hintEl.textContent = "Viewing Page " + (pageIdx + 1) + " of " + totalPages + " -- use < > arrows to step pages";
+        } else {
+          hintEl.textContent = "Switch to \"Enhanced Reveal\" to visualize invisible ink or alpha layers";
+        }
+      }
+
+      function buildBboxRect(bbox, pad, origW, origH) {
+        const x = Math.max(0, safeNum(bbox[0]) - pad);
+        const y = Math.max(0, safeNum(bbox[1]) - pad);
+        return {
+          x: x,
+          y: y,
+          w: Math.min(origW - x, safeNum(bbox[2]) + pad * 2),
+          h: Math.min(origH - y, safeNum(bbox[3]) + pad * 2)
+        };
+      }
+
+      function selectQuarGroup(grp) {
+        const qId = parseInt(grp.getAttribute("data-quar-id"), 10);
+        state.selectedQuarantineId = qId;
+        renderSummaryAndTables();
+        const row = document.getElementById("quar-row-" + qId);
+        if (row && row.scrollIntoView) {
+          row.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }
+
+      function renderBoundingBoxesSvg(svgEl, r, pageIdx, origW, origH) {
+        const strokeScale = Math.max(2, Math.round(Math.max(origW, origH) / 380));
+        const fontSize = Math.max(13, Math.round(Math.max(origW, origH) / 65));
+        const pad = Math.max(4, strokeScale);
+        let svgMarkup = "";
+
+        r.section_1_visible_text.forEach(function (v, idx) {
+          if (safeNum(v.frame_index) !== pageIdx || !Array.isArray(v.bbox) || v.bbox.length < 4) return;
+          const rect = buildBboxRect(v.bbox, pad, origW, origH);
+          const tagW = fontSize * 2.4;
+          const tagH = fontSize * 1.38;
+          const tagY = rect.y >= tagH + 2 ? (rect.y - tagH) : rect.y;
+
+          svgMarkup += "<g class=\"bbox-group\">" +
+            "<title>Section 1 Visible (V" + (idx + 1) + "): " + escapeHtml(v.text) + " | CR " + safeNum(v.contrast_ratio).toFixed(2) + ":1</title>" +
+            "<rect class=\"bbox-stroke\" x=\"" + rect.x + "\" y=\"" + rect.y + "\" width=\"" + rect.w + "\" height=\"" + rect.h + "\" " +
+              "fill=\"rgba(5, 150, 105, 0.12)\" stroke=\"" + PALETTE.emerald + "\" stroke-width=\"" + strokeScale + "\" rx=\"3\" />" +
+            "<rect x=\"" + rect.x + "\" y=\"" + tagY + "\" width=\"" + tagW + "\" height=\"" + tagH + "\" fill=\"" + BADGE_FILL_AA.emerald + "\" rx=\"2\" />" +
+            "<text x=\"" + (rect.x + fontSize * 0.35) + "\" y=\"" + (tagY + fontSize * 1.02) + "\" fill=\"#FFFFFF\" " +
+              "font-family=\"'IBM Plex Mono', monospace\" font-weight=\"600\" font-size=\"" + fontSize + "\">V" + (idx + 1) + "</text>" +
+            "</g>";
+        });
+
+        r.section_2_quarantined_items.forEach(function (q) {
+          if (!Array.isArray(q.bbox) || q.bbox.length < 4 || safeNum(q.frame_index) !== pageIdx) return;
+          const itemId = safeNum(q.item_id);
+          const risk = safeRiskLevel(q.risk_level);
+          const isCrit = risk === "CRITICAL";
+          const color = isCrit ? PALETTE.rose : PALETTE.amber;
+          const badgeFill = isCrit ? BADGE_FILL_AA.rose : BADGE_FILL_AA.amber;
+          const fillRgba = isCrit ? "rgba(225, 29, 72, 0.16)" : "rgba(217, 119, 6, 0.16)";
+          const rect = buildBboxRect(q.bbox, pad, origW, origH);
+          const label = "#" + itemId + " " + risk;
+          const tagW = Math.max(fontSize * 5.8, label.length * fontSize * 0.64);
+          const tagH = fontSize * 1.42;
+          const tagY = rect.y >= tagH + 2 ? (rect.y - tagH) : (rect.y + rect.h);
+          const flagsText = Array.isArray(q.security_flags) ? q.security_flags.join(", ") : "";
+
+          svgMarkup += "<g class=\"bbox-group\" tabindex=\"0\" role=\"button\" aria-label=\"Select quarantined finding " + escapeHtml(label) + "\" data-quar-id=\"" + itemId + "\">" +
+            "<title>Quarantined #" + itemId + " [" + risk + "]: " + escapeHtml(q.text) +
+              " (" + escapeHtml(flagsText) + ")</title>" +
+            "<rect class=\"bbox-stroke\" x=\"" + rect.x + "\" y=\"" + rect.y + "\" width=\"" + rect.w + "\" height=\"" + rect.h + "\" " +
+              "fill=\"" + fillRgba + "\" stroke=\"" + color + "\" stroke-width=\"" + (strokeScale + 1) + "\" rx=\"3\" />" +
+            "<rect x=\"" + rect.x + "\" y=\"" + tagY + "\" width=\"" + tagW + "\" height=\"" + tagH + "\" fill=\"" + badgeFill + "\" rx=\"2\" />" +
+            "<text x=\"" + (rect.x + fontSize * 0.35) + "\" y=\"" + (tagY + fontSize * 1.03) + "\" fill=\"#FFFFFF\" " +
+              "font-family=\"'IBM Plex Mono', monospace\" font-weight=\"600\" font-size=\"" + fontSize + "\">" + escapeHtml(label) + "</text>" +
+            "</g>";
+        });
+
+        svgEl.innerHTML = svgMarkup;
+        Array.prototype.forEach.call(svgEl.querySelectorAll("[data-quar-id]"), function (grp) {
+          grp.addEventListener("click", function () {
+            selectQuarGroup(grp);
+          });
+          grp.addEventListener("keydown", function (ev) {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              selectQuarGroup(grp);
+            }
+          });
+        });
+      }
+
       function renderInspectedImageAndBoxes() {
         const r = state.report;
         const imgEl = document.getElementById("inspected-image-el");
         const svgEl = document.getElementById("bbox-overlay-svg");
         const metaPill = document.getElementById("metadata-only-pill");
-        const hintEl = document.getElementById("reveal-hint-label");
-        const pageNavGroup = document.getElementById("page-nav-group");
-        const pagePrevBtn = document.getElementById("page-prev-btn");
-        const pageNextBtn = document.getElementById("page-next-btn");
-        const pageLabelEl = document.getElementById("page-indicator-label");
         if (!imgEl || !svgEl) return;
 
         const frames = getPreviewFrames(r);
         const totalPages = Math.max(1, frames.length);
-        if (state.activeFrameIndex >= totalPages) {
-          state.activeFrameIndex = totalPages - 1;
-        }
-        if (state.activeFrameIndex < 0) {
-          state.activeFrameIndex = 0;
-        }
+        state.activeFrameIndex = Math.min(Math.max(0, state.activeFrameIndex), totalPages - 1);
         const pageIdx = state.activeFrameIndex;
         const activeFrame = frames[pageIdx] || frames[0];
 
-        if (pageLabelEl) {
-          pageLabelEl.textContent = "Page " + (pageIdx + 1) + " of " + totalPages;
-        }
-        if (pagePrevBtn) {
-          pagePrevBtn.disabled = (pageIdx <= 0);
-        }
-        if (pageNextBtn) {
-          pageNextBtn.disabled = (pageIdx >= totalPages - 1);
-        }
-        if (pageNavGroup) {
-          pageNavGroup.classList.toggle("has-multipage", totalPages > 1);
-        }
+        updatePageNavigation(pageIdx, totalPages);
 
         const candidateUri = state.imageViewMode === "reveal"
           ? (activeFrame.reveal_data_uri || activeFrame.original_data_uri || "")
@@ -1192,35 +1330,16 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const activeUri = isSafeImageDataUri(candidateUri) ? candidateUri : "";
 
         if (activeUri) {
-          imgEl.src = activeUri;
+          if (imgEl.getAttribute("src") !== activeUri) {
+            imgEl.src = activeUri;
+          }
           imgEl.style.display = "block";
         } else {
           imgEl.removeAttribute("src");
           imgEl.style.display = "none";
         }
 
-        if (hintEl) {
-          const otherFlaggedPages = [];
-          if (totalPages > 1) {
-            r.section_2_quarantined_items.forEach(function (q) {
-              const qf = safeNum(q.frame_index);
-              if (q.bbox && qf !== pageIdx && otherFlaggedPages.indexOf(qf + 1) === -1) {
-                otherFlaggedPages.push(qf + 1);
-              }
-            });
-          }
-          if (state.imageViewMode === "reveal") {
-            hintEl.textContent = totalPages > 1
-              ? "Showing Enhanced Reveal for Page " + (pageIdx + 1) + " of " + totalPages
-              : "Showing Enhanced Reveal (contrast, chroma & alpha amplified)";
-          } else if (otherFlaggedPages.length > 0) {
-            hintEl.textContent = "Quarantined finding on Page " + otherFlaggedPages.join(", ") + " -- use < > page arrows to inspect";
-          } else if (totalPages > 1) {
-            hintEl.textContent = "Viewing Page " + (pageIdx + 1) + " of " + totalPages + " -- use < > arrows to step pages";
-          } else {
-            hintEl.textContent = "Switch to \"Enhanced Reveal\" to visualize invisible ink or alpha layers";
-          }
-        }
+        updateImageHint(r, pageIdx, totalPages);
 
         const origW = Math.max(1, safeNum(activeFrame.width || r.dimensions.width, 1));
         const origH = Math.max(1, safeNum(activeFrame.height || r.dimensions.height, 1));
@@ -1236,86 +1355,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           svgEl.innerHTML = "";
           return;
         }
-
-        const strokeScale = Math.max(2, Math.round(Math.max(origW, origH) / 380));
-        const fontSize = Math.max(13, Math.round(Math.max(origW, origH) / 65));
-        const pad = Math.max(4, strokeScale);
-        let svgMarkup = "";
-
-        // 1. Section 1 Verified Visible Boxes on active page (Emerald)
-        r.section_1_visible_text.forEach(function (v, idx) {
-          if (safeNum(v.frame_index) !== pageIdx || !Array.isArray(v.bbox) || v.bbox.length < 4) return;
-          const x = Math.max(0, safeNum(v.bbox[0]) - pad);
-          const y = Math.max(0, safeNum(v.bbox[1]) - pad);
-          const w = Math.min(origW - x, safeNum(v.bbox[2]) + pad * 2);
-          const h = Math.min(origH - y, safeNum(v.bbox[3]) + pad * 2);
-          const tagW = fontSize * 2.4;
-          const tagH = fontSize * 1.38;
-          const tagY = y >= tagH + 2 ? (y - tagH) : y;
-
-          svgMarkup += "<g class=\"bbox-group\">" +
-            "<title>Section 1 Visible (V" + (idx + 1) + "): " + escapeHtml(v.text) + " | CR " + safeNum(v.contrast_ratio).toFixed(2) + ":1</title>" +
-            "<rect class=\"bbox-stroke\" x=\"" + x + "\" y=\"" + y + "\" width=\"" + w + "\" height=\"" + h + "\" " +
-              "fill=\"rgba(5, 150, 105, 0.12)\" stroke=\"" + PALETTE.emerald + "\" stroke-width=\"" + strokeScale + "\" rx=\"3\" />" +
-            "<rect x=\"" + x + "\" y=\"" + tagY + "\" width=\"" + tagW + "\" height=\"" + tagH + "\" fill=\"" + BADGE_FILL_AA.emerald + "\" rx=\"2\" />" +
-            "<text x=\"" + (x + fontSize * 0.35) + "\" y=\"" + (tagY + fontSize * 1.02) + "\" fill=\"#FFFFFF\" " +
-              "font-family=\"'IBM Plex Mono', monospace\" font-weight=\"600\" font-size=\"" + fontSize + "\">V" + (idx + 1) + "</text>" +
-            "</g>";
-        });
-
-        // 2. Section 2 Quarantined / Tampered Boxes on active page (Deep Rose / Amber)
-        r.section_2_quarantined_items.forEach(function (q) {
-          if (!Array.isArray(q.bbox) || q.bbox.length < 4 || safeNum(q.frame_index) !== pageIdx) return;
-          const itemId = safeNum(q.item_id);
-          const risk = safeRiskLevel(q.risk_level);
-          const isCrit = risk === "CRITICAL";
-          const color = isCrit ? PALETTE.rose : PALETTE.amber;
-          const badgeFill = isCrit ? BADGE_FILL_AA.rose : BADGE_FILL_AA.amber;
-          const fillRgba = isCrit ? "rgba(225, 29, 72, 0.16)" : "rgba(217, 119, 6, 0.16)";
-          const x = Math.max(0, safeNum(q.bbox[0]) - pad);
-          const y = Math.max(0, safeNum(q.bbox[1]) - pad);
-          const w = Math.min(origW - x, safeNum(q.bbox[2]) + pad * 2);
-          const h = Math.min(origH - y, safeNum(q.bbox[3]) + pad * 2);
-          const label = "#" + itemId + " " + risk;
-          const tagW = Math.max(fontSize * 5.8, label.length * fontSize * 0.64);
-          const tagH = fontSize * 1.42;
-          const tagY = y >= tagH + 2 ? (y - tagH) : (y + h);
-          const flagsText = Array.isArray(q.security_flags) ? q.security_flags.join(", ") : "";
-
-          svgMarkup += "<g class=\"bbox-group\" tabindex=\"0\" role=\"button\" aria-label=\"Select quarantined finding " + escapeHtml(label) + "\" data-quar-id=\"" + itemId + "\">" +
-            "<title>Quarantined #" + itemId + " [" + risk + "]: " + escapeHtml(q.text) +
-              " (" + escapeHtml(flagsText) + ")</title>" +
-            "<rect class=\"bbox-stroke\" x=\"" + x + "\" y=\"" + y + "\" width=\"" + w + "\" height=\"" + h + "\" " +
-              "fill=\"" + fillRgba + "\" stroke=\"" + color + "\" stroke-width=\"" + (strokeScale + 1) + "\" rx=\"3\" />" +
-            "<rect x=\"" + x + "\" y=\"" + tagY + "\" width=\"" + tagW + "\" height=\"" + tagH + "\" fill=\"" + badgeFill + "\" rx=\"2\" />" +
-            "<text x=\"" + (x + fontSize * 0.35) + "\" y=\"" + (tagY + fontSize * 1.03) + "\" fill=\"#FFFFFF\" " +
-              "font-family=\"'IBM Plex Mono', monospace\" font-weight=\"600\" font-size=\"" + fontSize + "\">" + escapeHtml(label) + "</text>" +
-            "</g>";
-        });
-
-        svgEl.innerHTML = svgMarkup;
-
-        function selectQuarGroup(grp) {
-          const qId = parseInt(grp.getAttribute("data-quar-id"), 10);
-          state.selectedQuarantineId = qId;
-          renderSummaryAndTables();
-          const row = document.getElementById("quar-row-" + qId);
-          if (row && row.scrollIntoView) {
-            row.scrollIntoView({ behavior: "smooth", block: "nearest" });
-          }
-        }
-
-        Array.prototype.forEach.call(svgEl.querySelectorAll("[data-quar-id]"), function (grp) {
-          grp.addEventListener("click", function () {
-            selectQuarGroup(grp);
-          });
-          grp.addEventListener("keydown", function (ev) {
-            if (ev.key === "Enter" || ev.key === " ") {
-              ev.preventDefault();
-              selectQuarGroup(grp);
-            }
-          });
-        });
+        renderBoundingBoxesSvg(svgEl, r, pageIdx, origW, origH);
       }
 
       function renderChannelBreakdown() {
@@ -1389,7 +1429,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         renderChannelBreakdown();
       }
 
-      function setImageViewMode(mode, skipRender) {
+      function syncImageViewMode(mode) {
         state.imageViewMode = mode;
         const btnOrig = document.getElementById("view-btn-original");
         const btnRev = document.getElementById("view-btn-reveal");
@@ -1401,7 +1441,11 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           btnRev.classList.toggle("active", mode === "reveal");
           btnRev.setAttribute("aria-pressed", mode === "reveal" ? "true" : "false");
         }
-        if (!skipRender && state.report) renderInspectedImageAndBoxes();
+      }
+
+      function setImageViewMode(mode) {
+        syncImageViewMode(mode);
+        if (state.report) renderInspectedImageAndBoxes();
       }
 
       function setImageToolbarDisabled(isDisabled) {
@@ -1553,7 +1597,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         state.report = newReport;
         state.activeFrameIndex = 0;
         state.selectedQuarantineId = null;
-        setImageViewMode("original", true);
+        syncImageViewMode("original");
         renderVisualizations();
         const frames = getPreviewFrames(newReport);
         const pageInfo = frames.length > 1 ? " [" + frames.length + " pages]" : "";
@@ -1641,78 +1685,76 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           });
       }
 
-      (function bindInteractions() {
-        const fileInput = document.getElementById("load-image-file-input");
-        const btnOrig = document.getElementById("view-btn-original");
-        const btnRev = document.getElementById("view-btn-reveal");
-        const toggleBoxesBtn = document.getElementById("toggle-boxes-btn");
-        const pagePrevBtn = document.getElementById("page-prev-btn");
-        const pageNextBtn = document.getElementById("page-next-btn");
+      const fileInput = document.getElementById("load-image-file-input");
+      const btnOrig = document.getElementById("view-btn-original");
+      const btnRev = document.getElementById("view-btn-reveal");
+      const toggleBoxesBtn = document.getElementById("toggle-boxes-btn");
+      const pagePrevBtn = document.getElementById("page-prev-btn");
+      const pageNextBtn = document.getElementById("page-next-btn");
 
-        if (fileInput) {
-          fileInput.addEventListener("change", function () {
-            if (fileInput.files && fileInput.files.length > 0) {
-              const selected = fileInput.files[0];
-              uploadAndExecuteSkill(selected);
-              fileInput.value = "";
+      if (fileInput) {
+        fileInput.addEventListener("change", function () {
+          if (fileInput.files && fileInput.files.length > 0) {
+            const selected = fileInput.files[0];
+            uploadAndExecuteSkill(selected);
+            fileInput.value = "";
+          }
+        });
+      }
+
+      if (pagePrevBtn) {
+        pagePrevBtn.addEventListener("click", function () {
+          setActivePage(state.activeFrameIndex - 1);
+        });
+      }
+      if (pageNextBtn) {
+        pageNextBtn.addEventListener("click", function () {
+          setActivePage(state.activeFrameIndex + 1);
+        });
+      }
+
+      document.addEventListener("keydown", function (ev) {
+        const activeTag = document.activeElement ? document.activeElement.tagName : "";
+        if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
+        if (getPreviewFrames(state.report).length <= 1) return;
+        if (ev.key === "ArrowLeft") {
+          setActivePage(state.activeFrameIndex - 1);
+        } else if (ev.key === "ArrowRight") {
+          setActivePage(state.activeFrameIndex + 1);
+        }
+      });
+
+      if (btnOrig) btnOrig.addEventListener("click", function () { setImageViewMode("original"); });
+      if (btnRev) btnRev.addEventListener("click", function () { setImageViewMode("reveal"); });
+      if (toggleBoxesBtn) {
+        toggleBoxesBtn.addEventListener("click", function () {
+          state.showBoxes = !state.showBoxes;
+          toggleBoxesBtn.textContent = state.showBoxes ? "Boxes: On" : "Boxes: Off";
+          toggleBoxesBtn.classList.toggle("active-toggle", state.showBoxes);
+          toggleBoxesBtn.setAttribute("aria-pressed", state.showBoxes ? "true" : "false");
+          renderInspectedImageAndBoxes();
+        });
+      }
+
+      document.getElementById("copy-sec1-btn").addEventListener("click", function () {
+        const text = document.getElementById("sec1-text-box").textContent;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text);
+        }
+      });
+
+      if (typeof EventSource !== "undefined") {
+        try {
+          const sseUrl = API_BASE + "/events" + (STUDIO_TOKEN ? "?token=" + encodeURIComponent(STUDIO_TOKEN) : "");
+          const es = new EventSource(sseUrl);
+          es.addEventListener("scan_update", function (evt) {
+            const incoming = JSON.parse(evt.data);
+            if (!state.report || incoming.sha256 !== state.report.sha256 || incoming.image_filename !== state.report.image_filename) {
+              applyNewScanReport(incoming);
             }
           });
-        }
-
-        if (pagePrevBtn) {
-          pagePrevBtn.addEventListener("click", function () {
-            setActivePage(state.activeFrameIndex - 1);
-          });
-        }
-        if (pageNextBtn) {
-          pageNextBtn.addEventListener("click", function () {
-            setActivePage(state.activeFrameIndex + 1);
-          });
-        }
-
-        document.addEventListener("keydown", function (ev) {
-          const activeTag = document.activeElement ? document.activeElement.tagName : "";
-          if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
-          if (getPreviewFrames(state.report).length <= 1) return;
-          if (ev.key === "ArrowLeft") {
-            setActivePage(state.activeFrameIndex - 1);
-          } else if (ev.key === "ArrowRight") {
-            setActivePage(state.activeFrameIndex + 1);
-          }
-        });
-
-        if (btnOrig) btnOrig.addEventListener("click", function () { setImageViewMode("original"); });
-        if (btnRev) btnRev.addEventListener("click", function () { setImageViewMode("reveal"); });
-        if (toggleBoxesBtn) {
-          toggleBoxesBtn.addEventListener("click", function () {
-            state.showBoxes = !state.showBoxes;
-            toggleBoxesBtn.textContent = state.showBoxes ? "Boxes: On" : "Boxes: Off";
-            toggleBoxesBtn.classList.toggle("active-toggle", state.showBoxes);
-            toggleBoxesBtn.setAttribute("aria-pressed", state.showBoxes ? "true" : "false");
-            renderInspectedImageAndBoxes();
-          });
-        }
-
-        document.getElementById("copy-sec1-btn").addEventListener("click", function () {
-          const text = document.getElementById("sec1-text-box").textContent;
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(text);
-          }
-        });
-
-        if (typeof EventSource !== "undefined") {
-          try {
-            const sseUrl = API_BASE + "/events" + (STUDIO_TOKEN ? "?token=" + encodeURIComponent(STUDIO_TOKEN) : "");
-            const es = new EventSource(sseUrl);
-            es.addEventListener("scan_update", function (evt) {
-              const incoming = JSON.parse(evt.data);
-              if (!state.report || incoming.sha256 !== state.report.sha256 || incoming.image_filename !== state.report.image_filename) {
-                applyNewScanReport(incoming);
-              }
-            });
-          } catch (_) {}
-        }
-      })();
+        } catch (_) {}
+      }
 
       applyTheme(state.themeMode);
       renderVisualizations();

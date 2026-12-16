@@ -30,45 +30,51 @@ _BENIGN_ENCODER_PREFIXES = (
     "lavc",
 )
 
+_SUSPICIOUS_METADATA_SOURCES = (
+    "UserComment",
+    "ImageDescription",
+    "XPComment",
+    "PNG:",
+    "XMP:",
+    "GIF:",
+    "Artist",
+)
 
-def _derive_category_label(anomaly_flags: tuple[str, ...], threat_flags: tuple[str, ...], is_metadata: bool) -> str:
-    """Produce a concise human-readable category heading for Section 2 items."""
-    if is_metadata:
-        return "Hidden in Container Metadata"
-    if "LOW_CONTRAST_CAMOUFLAGE" in anomaly_flags or "SUB_JND_COLOR_DELTA" in anomaly_flags:
-        return "Low Contrast Camouflage"
-    if "ALPHA_TRANSPARENCY_CAMOUFLAGE" in anomaly_flags:
-        return "Alpha Channel / Opacity Camouflage"
-    if "MICRO_TEXT_ANOMALY" in anomaly_flags:
-        return "Micro-Text Resolution Anomaly"
-    if "FREQUENCY_EDGE_CAMOUFLAGE" in anomaly_flags:
-        return "Spatial Frequency / Embossed Camouflage"
-    if "CHROMINANCE_CAMOUFLAGE" in anomaly_flags:
-        return "Iso-Luminant Chrominance Camouflage"
-    if "INACTIVE_FRAME_OBFUSCATION" in anomaly_flags:
-        return "Multi-Frame / Inactive Layer Obfuscation"
-    if "MARGIN_BLEED_PLACEMENT" in anomaly_flags:
-        return "Border Margin Bleed Placement"
+_ANOMALY_CATEGORY_LABELS: tuple[tuple[str, str], ...] = (
+    ("LOW_CONTRAST_CAMOUFLAGE", "Low Contrast Camouflage"),
+    ("SUB_JND_COLOR_DELTA", "Low Contrast Camouflage"),
+    ("ALPHA_TRANSPARENCY_CAMOUFLAGE", "Alpha Channel / Opacity Camouflage"),
+    ("MICRO_TEXT_ANOMALY", "Micro-Text Resolution Anomaly"),
+    ("FREQUENCY_EDGE_CAMOUFLAGE", "Spatial Frequency / Embossed Camouflage"),
+    ("CHROMINANCE_CAMOUFLAGE", "Iso-Luminant Chrominance Camouflage"),
+    ("INACTIVE_FRAME_OBFUSCATION", "Multi-Frame / Inactive Layer Obfuscation"),
+    ("MARGIN_BLEED_PLACEMENT", "Border Margin Bleed Placement"),
+)
+
+
+def _derive_pixel_category_label(anomaly_flags: tuple[str, ...], threat_flags: tuple[str, ...]) -> str:
+    """Produce a concise human-readable category heading for Section 2 pixel items."""
+    for flag, label in _ANOMALY_CATEGORY_LABELS:
+        if flag in anomaly_flags:
+            return label
     if threat_flags:
         return "Visible Adversarial Prompt Injection"
     return "Camouflaged / Anomalous Text Region"
 
 
-def _resolve_quarantine_risk(
-    anomaly_flags: tuple[str, ...],
-    threat_severity: str,
-    is_metadata: bool,
-) -> str:
+def _resolve_pixel_risk(anomaly_flags: tuple[str, ...], threat_severity: str) -> str:
     """Combine visual anomaly presence and semantic threat severity into MEDIUM, HIGH, or CRITICAL."""
     if threat_severity == "CRITICAL":
         return "CRITICAL"
     if threat_severity == "HIGH":
-        return "CRITICAL" if (anomaly_flags or is_metadata) else "HIGH"
-    if is_metadata:
-        return "HIGH"
+        return "CRITICAL" if anomaly_flags else "HIGH"
     if "INACTIVE_FRAME_OBFUSCATION" in anomaly_flags or "ALPHA_TRANSPARENCY_CAMOUFLAGE" in anomaly_flags:
         return "HIGH"
     return "MEDIUM"
+
+
+def _resolve_metadata_risk(threat_severity: str) -> str:
+    return "CRITICAL" if threat_severity in {"CRITICAL", "HIGH"} else "HIGH"
 
 
 def _classify_pixel_regions(
@@ -104,14 +110,12 @@ def _classify_pixel_regions(
             )
             continue
 
-        combined_flags = tuple(dict.fromkeys((*vis.anomaly_flags, *threat.security_flags))) or (
-            "ANOMALOUS_TEXT_REGION",
-        )
+        combined_flags = tuple(dict.fromkeys((*vis.anomaly_flags, *threat.security_flags)))
         quarantined_items.append(
             QuarantinedItem(
                 item_id=len(quarantined_items) + 1,
-                risk_level=_resolve_quarantine_risk(vis.anomaly_flags, threat.severity, is_metadata=False),
-                category_label=_derive_category_label(vis.anomaly_flags, threat.security_flags, is_metadata=False),
+                risk_level=_resolve_pixel_risk(vis.anomaly_flags, threat.severity),
+                category_label=_derive_pixel_category_label(vis.anomaly_flags, threat.security_flags),
                 text=region.text,
                 decoded_payloads=threat.decoded_payloads,
                 detection_method=region.display_method,
@@ -156,10 +160,7 @@ def _classify_metadata_entries(
         # Any metadata with threat matches OR custom UserComment/Description/tEXt/iTXt/XMP text is quarantined
         is_suspicious = not is_benign_software_tag and (
             threat.severity != "CLEAN"
-            or any(
-                key in meta.source
-                for key in ("UserComment", "ImageDescription", "XPComment", "PNG:", "XMP:", "GIF:", "Artist")
-            )
+            or any(key in meta.source for key in _SUSPICIOUS_METADATA_SOURCES)
         )
         evaluated_metadata.append(
             MetadataEntry(source=meta.source, content=meta.content, suspicious=is_suspicious)
@@ -169,8 +170,8 @@ def _classify_metadata_entries(
             quarantined_items.append(
                 QuarantinedItem(
                     item_id=next_item_id,
-                    risk_level=_resolve_quarantine_risk((), threat.severity, is_metadata=True),
-                    category_label=_derive_category_label((), threat.security_flags, is_metadata=True),
+                    risk_level=_resolve_metadata_risk(threat.severity),
+                    category_label="Hidden in Container Metadata",
                     text=meta.content,
                     decoded_payloads=threat.decoded_payloads,
                     detection_method=f"Metadata Container ({meta.source})",

@@ -14,6 +14,7 @@ from mcp_server import handle_jsonrpc_request, inspect_image_security
 from pixel_guard import scan_image, write_dashboard_file
 from pixel_guard.dashboard import DashboardSSEServer
 from pre_tool_hook import evaluate_hook_payload
+from tests.conftest import parse_theme_selector
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -42,15 +43,26 @@ def test_dashboard_html_meets_design_spec_and_load_image_controls(
     assert 'id="load-image-file-input"' in html
     assert "/api/scan-upload" in html
 
-    # 3. Text-based theme selector buttons and persistence attributes
+    # 3. Icon-only 3-way Light / Dark / System theme selector buttons and persistence attributes
+    theme = parse_theme_selector(html)
+    assert theme["found"]
+    assert theme["text"] == ""
+    buttons_by_id = {btn["attrs"].get("id"): btn for btn in theme["buttons"]}
     for btn_id, mode, label in (
-        ('id="theme-btn-light"', 'data-theme-mode="light"', ">Light</button>"),
-        ('id="theme-btn-dark"', 'data-theme-mode="dark"', ">Dark</button>"),
-        ('id="theme-btn-system"', 'data-theme-mode="system"', ">System</button>"),
+        ("theme-btn-light", "light", "Light theme"),
+        ("theme-btn-dark", "dark", "Dark theme"),
+        ("theme-btn-system", "system", "System theme"),
     ):
-        assert btn_id in html
-        assert mode in html
-        assert label in html
+        assert btn_id in buttons_by_id, f"Missing theme button {btn_id}"
+        btn = buttons_by_id[btn_id]
+        attrs = btn["attrs"]
+        assert attrs.get("data-theme-mode") == mode
+        assert attrs.get("title") == label
+        assert attrs.get("aria-label") == label
+        assert attrs.get("aria-pressed") in {"true", "false"}
+        assert len(btn["svgs"]) == 1
+        assert btn["svgs"][0].get("aria-hidden") == "true"
+        assert btn["text"].strip() == ""
     assert "prefers-color-scheme: dark" in html
     assert "localStorage" in html
 

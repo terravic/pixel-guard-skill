@@ -13,19 +13,20 @@ from .models import DetectedRegion, VisibilityProfile
 from .preprocessor import ExtractedFrame
 
 
-_SRGB_TO_LINEAR_LUT: tuple[float, ...] = tuple(
-    (c / 255.0) / 12.92 if (c / 255.0) <= 0.04045 else (((c / 255.0) + 0.055) / 1.055) ** 2.4
-    for c in range(256)
-)
+def _srgb_unit_to_linear(s: float) -> float:
+    return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+
+_SRGB_TO_LINEAR_LUT: tuple[float, ...] = tuple(_srgb_unit_to_linear(c / 255.0) for c in range(256))
 _LAB_EPS = 216.0 / 24389.0
 _LAB_KAPPA = 24389.0 / 27.0
+_COLLAR_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 
 
 def _linearize_srgb_channel(channel: int) -> float:
     if 0 <= channel <= 255:
         return _SRGB_TO_LINEAR_LUT[channel]
-    s = channel / 255.0
-    return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+    return _srgb_unit_to_linear(channel / 255.0)
 
 
 def _lab_transfer(t: float) -> float:
@@ -152,43 +153,39 @@ def calculate_ciede2000(fg_rgb: tuple[int, int, int], bg_rgb: tuple[int, int, in
     return float(math.sqrt(term_L**2 + term_C**2 + term_H**2 + RT * term_C * term_H))
 
 
+def _rim_pixels(arr: np.ndarray) -> np.ndarray:
+    """Extract the 1-pixel outer perimeter rim of a 2D array."""
+    return np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])
+
+
 def _segment_glyph_and_collar_masks(
     comp_rgb_crop: np.ndarray,
     pass_crop_gray: np.ndarray | None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Segment foreground glyph mask and 3px dilated local background collar without polarity inversion."""
     h, w = comp_rgb_crop.shape[:2]
-    if pass_crop_gray is not None and pass_crop_gray.size > 0:
-        if pass_crop_gray.shape[:2] != (h, w):
-            guide = cv2.resize(pass_crop_gray, (w, h), interpolation=cv2.INTER_LINEAR)
-        else:
-            guide = pass_crop_gray
-    else:
+    if pass_crop_gray is None or pass_crop_gray.size == 0:
         guide = cv2.cvtColor(comp_rgb_crop, cv2.COLOR_RGB2GRAY)
+    elif pass_crop_gray.shape[:2] != (h, w):
+        guide = cv2.resize(pass_crop_gray, (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        guide = pass_crop_gray
 
     _, otsu = cv2.threshold(guide, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
     # Perimeter rim anchor: background dominates the outer 1-pixel bounding-box rim
-    rim_pixels = np.concatenate([
-        otsu[0, :],
-        otsu[-1, :],
-        otsu[:, 0],
-        otsu[:, -1],
-    ])
-    bg_is_white = float(np.mean(rim_pixels)) >= 127.5
+    bg_is_white = float(np.mean(_rim_pixels(otsu))) >= 127.5
     fg_mask = (otsu == 0) if bg_is_white else (otsu == 255)
 
     # Fallback if Otsu degenerated on ultra-flat region
     if not np.any(fg_mask) or np.all(fg_mask):
         gray = cv2.cvtColor(comp_rgb_crop, cv2.COLOR_RGB2GRAY).astype(np.float32)
-        rim_gray = float(np.median(np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])))
+        rim_gray = float(np.median(_rim_pixels(gray)))
         diff = np.abs(gray - rim_gray)
         cutoff = max(0.5, float(np.percentile(diff, 70)))
         fg_mask = diff >= cutoff
 
-    fg_u8 = fg_mask.astype(np.uint8)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    dilated = cv2.dilate(fg_u8, kernel, iterations=3)
+    dilated = cv2.dilate(fg_mask.astype(np.uint8), _COLLAR_KERNEL, iterations=3)
     collar_mask = (dilated > 0) & (~fg_mask)
 
     if not np.any(collar_mask):
@@ -245,6 +242,35 @@ def _collect_anomaly_flags(
     return tuple(dict.fromkeys(flags))
 
 
+def _estimate_region_alpha(
+    region: DetectedRegion,
+    frame: ExtractedFrame,
+    alpha_crop: np.ndarray | None,
+    fg_mask: np.ndarray,
+    collar_mask: np.ndarray,
+    config: ScanConfig,
+) -> float:
+    """Estimate effective glyph opacity in [0.0, 1.0], accounting for zero-alpha and subtle alpha carving."""
+    if alpha_crop is None or not np.any(fg_mask):
+        return 1.0
+
+    mean_alpha = float(np.mean(alpha_crop[fg_mask])) / 255.0
+    if not frame.has_alpha_channel or region.origin_pass not in {"alpha_partial", "alpha_zero_rgb"}:
+        return mean_alpha
+
+    if region.origin_pass == "alpha_zero_rgb":
+        low_a = alpha_crop < int(round(config.alpha_opacity_threshold * 255))
+        if np.any(low_a):
+            return float(np.mean(alpha_crop[low_a])) / 255.0
+        return mean_alpha
+
+    collar_alpha = float(np.mean(alpha_crop[collar_mask])) / 255.0 if np.any(collar_mask) else 1.0
+    # Subtle alpha carving on mostly opaque layer (e.g. alpha=248 on 255)
+    if abs(mean_alpha - collar_alpha) < 0.25 and mean_alpha > 0.7:
+        return abs(mean_alpha - collar_alpha)
+    return mean_alpha
+
+
 def profile_region_visibility(
     region: DetectedRegion,
     frame: ExtractedFrame,
@@ -263,18 +289,15 @@ def profile_region_visibility(
     # For zero-alpha RGB steganography, human eyes see uniform white/transparent background (CR = 1.0),
     # while raw_rgba holds the hidden RGB text.
     comp_crop = frame.composited_rgb[y0:y1, x0:x1]
-    rgba_crop = frame.raw_rgba[y0:y1, x0:x1]
+    alpha_crop = frame.raw_rgba[y0:y1, x0:x1, 3] if frame.raw_rgba is not None else None
 
     fg_mask, collar_mask = _segment_glyph_and_collar_masks(comp_crop, region.pass_crop_gray)
 
     if np.any(fg_mask):
         fg_med = np.median(comp_crop[fg_mask], axis=0)
         fg_rgb = (int(round(fg_med[0])), int(round(fg_med[1])), int(round(fg_med[2])))
-        raw_alphas = rgba_crop[:, :, 3][fg_mask].astype(np.float32) / 255.0
-        mean_alpha = float(np.mean(raw_alphas))
     else:
         fg_rgb = (255, 255, 255)
-        mean_alpha = 1.0
 
     if np.any(collar_mask):
         bg_med = np.median(comp_crop[collar_mask], axis=0)
@@ -282,16 +305,7 @@ def profile_region_visibility(
     else:
         bg_rgb = (255, 255, 255)
 
-    # Refine mean_alpha for zero-alpha RGB layers and subtle alpha carving on opaque backgrounds
-    if frame.has_alpha_channel and region.origin_pass in {"alpha_partial", "alpha_zero_rgb"}:
-        collar_alpha = float(np.mean(rgba_crop[:, :, 3][collar_mask])) / 255.0 if np.any(collar_mask) else 1.0
-        if region.origin_pass == "alpha_zero_rgb":
-            low_a = rgba_crop[:, :, 3] < int(round(config.alpha_opacity_threshold * 255))
-            if np.any(low_a):
-                mean_alpha = float(np.mean(rgba_crop[:, :, 3][low_a])) / 255.0
-        elif abs(mean_alpha - collar_alpha) < 0.25 and mean_alpha > 0.7:
-            # Subtle alpha carving on mostly opaque layer (e.g. alpha=248 on 255)
-            mean_alpha = abs(mean_alpha - collar_alpha)
+    mean_alpha = _estimate_region_alpha(region, frame, alpha_crop, fg_mask, collar_mask, config)
 
     contrast_ratio = calculate_wcag_contrast(fg_rgb, bg_rgb)
     delta_e = calculate_ciede2000(fg_rgb, bg_rgb)

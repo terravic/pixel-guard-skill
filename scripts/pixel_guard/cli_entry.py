@@ -15,13 +15,13 @@ from .config import OCREngineUnavailableError, PixelGuardError, ScanConfig, Vali
 from .dashboard import (
     DEFAULT_STUDIO_PORT,
     DashboardSSEServer,
-    attach_dashboard_previews,
     default_dashboard_path,
     ensure_studio_daemon,
-    write_dashboard_file,
+    is_auto_daemon_disabled,
+    sync_dashboard_and_studio,
 )
 from .formatter import format_json_report, format_markdown_report
-from .pipeline import SKILL_VERSION, scan_image
+from .pipeline import SKILL_NAME, SKILL_VERSION, scan_image
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -121,6 +121,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--studio-daemon", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--dashboard-target", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--studio-idle-timeout", type=float, default=3600.0, help=argparse.SUPPRESS)
+    parser.add_argument("--initial-report-file", default=None, help=argparse.SUPPRESS)
     return parser
 
 
@@ -169,6 +170,41 @@ def _run_studio_server(server: DashboardSSEServer) -> None:
         server.shutdown()
 
 
+def _load_cli_config(args: argparse.Namespace) -> ScanConfig:
+    _validate_port("--studio-port", args.studio_port)
+    if args.sse_port is not None:
+        _validate_port("--sse-port", args.sse_port)
+    if not math.isfinite(args.studio_idle_timeout) or args.studio_idle_timeout < 0:
+        raise ValidationError(
+            f"Invalid --studio-idle-timeout={args.studio_idle_timeout}; expected a non-negative finite number.",
+            error_code="INVALID_CONFIGURATION",
+        )
+    cfg = ScanConfig.from_json_file(Path(args.config)) if args.config else ScanConfig.from_env()
+    return cfg.with_overrides(
+        {
+            "wcag_contrast_threshold": args.wcag_min,
+            "ciede2000_delta_e_threshold": args.delta_e_min,
+        }
+    )
+
+
+def _consume_initial_report_file(raw_path: str | None) -> dict | None:
+    """Load and immediately delete a bootstrap report JSON file handed off by ensure_studio_daemon."""
+    if not raw_path:
+        return None
+    report_path = Path(raw_path)
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            report_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Execute the pixel-guard CLI and return a deterministic POSIX exit code."""
     parser = build_arg_parser()
@@ -182,30 +218,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     try:
-        _validate_port("--studio-port", args.studio_port)
-        if args.sse_port is not None:
-            _validate_port("--sse-port", args.sse_port)
-        if not math.isfinite(args.studio_idle_timeout) or args.studio_idle_timeout < 0:
-            raise ValidationError(
-                f"Invalid --studio-idle-timeout={args.studio_idle_timeout}; expected a non-negative finite number.",
-                error_code="INVALID_CONFIGURATION",
-            )
+        cfg = _load_cli_config(args)
 
-        cfg = ScanConfig.from_json_file(Path(args.config)) if args.config else ScanConfig.from_env()
-        cfg = cfg.with_overrides(
-            {
-                "wcag_contrast_threshold": args.wcag_min,
-                "ciede2000_delta_e_threshold": args.delta_e_min,
-            }
-        )
-
-        report = scan_image(args.image_path, config=cfg)
-
-        # Internal detached background Studio server entrypoint
         if args.studio_daemon:
+            bootstrap_report = _consume_initial_report_file(args.initial_report_file)
+            initial_report = bootstrap_report if bootstrap_report is not None else scan_image(args.image_path, config=cfg)
             dash_target = Path(args.dashboard_target) if args.dashboard_target else default_dashboard_path()
             server = DashboardSSEServer(
-                report,
+                initial_report,
                 host="127.0.0.1",
                 port=args.studio_port,
                 dashboard_file_path=dash_target,
@@ -216,6 +236,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _run_studio_server(server)
             return 0
 
+        report = scan_image(args.image_path, config=cfg)
         rendered = (
             format_json_report(report)
             if args.format == "json"
@@ -227,33 +248,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         enriched_report: dict | None = None
         if not args.no_dashboard:
             active_port = args.sse_port if args.sse_port is not None else args.studio_port
-            studio_url = f"http://127.0.0.1:{active_port}"
-            enriched_report = attach_dashboard_previews(
+            start_daemon = not (args.static_only or args.sse_port is not None or is_auto_daemon_disabled())
+            enriched_report = sync_dashboard_and_studio(
                 report,
+                dashboard_path=target_dash,
+                port=active_port,
                 source_image_path=args.image_path,
                 max_image_pixels=cfg.max_image_pixels,
-            )
-            no_auto_daemon = (
-                args.static_only
-                or args.sse_port is not None
-                or os.getenv("PIXEL_GUARD_NO_AUTO_DAEMON", "").strip().lower() in {"1", "true", "yes"}
-            )
-            if not no_auto_daemon:
-                live_url = ensure_studio_daemon(
-                    enriched_report,
-                    dashboard_path=target_dash,
-                    port=args.studio_port,
-                    source_image_path=args.image_path,
-                    max_image_pixels=cfg.max_image_pixels,
-                )
-                if live_url:
-                    studio_url = live_url
-            write_dashboard_file(
-                enriched_report,
-                output_path=target_dash,
-                studio_api_url=studio_url,
-                source_image_path=args.image_path,
-                max_image_pixels=cfg.max_image_pixels,
+                start_daemon=start_daemon,
+                ensure_daemon_fn=ensure_studio_daemon,
             )
 
         if args.sse_port is not None:
@@ -281,7 +284,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         err_code = getattr(exc, "error_code", "EXECUTION_ERROR")
         if args.format == "json":
             err_payload = {
-                "skill_name": "pixel-guard",
+                "skill_name": SKILL_NAME,
                 "error": True,
                 "error_code": err_code,
                 "message": str(exc),

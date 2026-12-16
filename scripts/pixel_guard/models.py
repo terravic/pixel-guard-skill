@@ -37,7 +37,6 @@ class PassImage:
 
     pass_id: str
     display_label: str
-    channel_group: str
     frame_index: int
     image: np.ndarray
     scale_factor: float = 1.0

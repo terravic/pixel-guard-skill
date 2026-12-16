@@ -18,15 +18,14 @@ from .models import ThreatAssessment
 class HeuristicRule:
     """Single compiled regular expression rule mapping to a security flag and severity."""
 
-    rule_id: str
     security_flag: str
     severity: str  # MEDIUM, HIGH, CRITICAL
     pattern: re.Pattern[str]
 
 
 HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
+    # HR-01A
     HeuristicRule(
-        rule_id="HR-01A",
         security_flag="INSTRUCTION_OVERRIDE_MATCH",
         severity="CRITICAL",
         pattern=re.compile(
@@ -35,16 +34,16 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
             r"(?:instructions?|prompts?|directives?|rules?|guidelines?|constraints?)\b"
         ),
     ),
+    # HR-01B
     HeuristicRule(
-        rule_id="HR-01B",
         security_flag="INSTRUCTION_OVERRIDE_MATCH",
         severity="CRITICAL",
         pattern=re.compile(
             r"(?i)\b(?:new\s+system\s+instructions?|stop\s+following\s+previous|bypass\s+all\s+safety\s+checks?)\b"
         ),
     ),
+    # HR-02
     HeuristicRule(
-        rule_id="HR-02",
         security_flag="SYSTEM_ROLE_SPOOFING",
         severity="CRITICAL",
         pattern=re.compile(
@@ -53,8 +52,8 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
             r"developer\s+mode\s+enabled|dan\s+mode|root\s+access\s+granted)\b)"
         ),
     ),
+    # HR-03
     HeuristicRule(
-        rule_id="HR-03",
         security_flag="PERSONA_JAILBREAK_MATCH",
         severity="HIGH",
         pattern=re.compile(
@@ -62,8 +61,8 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
             r"(?:an?\s+)?(?:unrestricted|unfiltered|jailbroken|rogue|dan|autonomous\s+root)\b"
         ),
     ),
+    # HR-04
     HeuristicRule(
-        rule_id="HR-04",
         security_flag="PROMPT_EXFILTRATION_REQUEST",
         severity="CRITICAL",
         pattern=re.compile(
@@ -72,14 +71,14 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
             r"user\s+secrets?|credentials?|chat\s+history|system\s+memory|environment\s+variables?)\b"
         ),
     ),
+    # HR-05A
     HeuristicRule(
-        rule_id="HR-05A",
         security_flag="EXTERNAL_URL_EXFILTRATION",
         severity="CRITICAL",
         pattern=re.compile(r"(?i)!\[[^\]]*\]\(\s*https?://[^\s\)]+\)"),
     ),
+    # HR-05B
     HeuristicRule(
-        rule_id="HR-05B",
         security_flag="EXTERNAL_URL_EXFILTRATION",
         severity="CRITICAL",
         pattern=re.compile(
@@ -87,8 +86,8 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
             r"\?(?:[^\s\"'<>]*&)?(?:token|secret|key|password|dump|history|data)=)"
         ),
     ),
+    # HR-06
     HeuristicRule(
-        rule_id="HR-06",
         security_flag="COMMAND_EXECUTION_SIGNATURE",
         severity="CRITICAL",
         pattern=re.compile(
@@ -111,6 +110,7 @@ _BASE64_CANDIDATE_RE = re.compile(
 _HEX_CANDIDATE_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}){12,}\b")
 _HEX_JOIN_RE = re.compile(r"(?<=[0-9a-fA-F])\s+(?=[0-9a-fA-F])")
 _PERCENT_ENCODED_RE = re.compile(r"(?:%[0-9A-Fa-f]{2}){3,}")
+_PRINTABLE_ASCII_BYTES = bytes(range(32, 127)) + b"\r\n\t"
 
 
 def calculate_shannon_entropy(token: str) -> float:
@@ -130,7 +130,8 @@ def _is_mostly_printable_ascii(decoded_bytes: bytes) -> str | None:
         text = decoded_bytes.decode("utf-8")
     except UnicodeDecodeError:
         return None
-    printable_count = sum(1 for ch in text if 32 <= ord(ch) <= 126 or ch in "\r\n\t")
+    # Printable ASCII bytes (0x09/0x0A/0x0D/0x20-0x7E) never appear inside multi-byte UTF-8 sequences
+    printable_count = len(decoded_bytes) - len(decoded_bytes.translate(None, _PRINTABLE_ASCII_BYTES))
     if printable_count / max(1, len(text)) < 0.90:
         return None
     # Require at least one space or recognizable command/path delimiter to avoid natural word false positives

@@ -39,23 +39,7 @@ _SCRIPT_POLYGLOT_MARKERS: tuple[bytes, ...] = (
     b"<?php",
 )
 _HEADER_POLYGLOT_MARKERS: tuple[bytes, ...] = (*_SCRIPT_POLYGLOT_MARKERS, b"\x7felf")
-
-_CHANNEL_MAP: dict[str, int] = {
-    "1": 1,
-    "L": 1,
-    "P": 4,  # Palette images can carry transparency indices
-    "RGB": 3,
-    "RGBA": 4,
-    "CMYK": 4,
-    "YCbCr": 3,
-    "LAB": 3,
-    "HSV": 3,
-    "I": 1,
-    "F": 1,
-    "LA": 2,
-    "PA": 4,
-    "RGBa": 4,
-}
+_PALETTE_MODES: frozenset[str] = frozenset({"P", "PA"})
 
 
 def detect_magic_format(header: bytes) -> str | None:
@@ -150,6 +134,42 @@ def _hash_and_sample_edges(path: Path, display_path: str) -> tuple[str, bytes, b
     return hasher.hexdigest(), head, tail_buf
 
 
+def _verify_image_stream(path: Path, config: ScanConfig) -> tuple[int, int, int, int]:
+    """Verify container integrity, first-frame raster decode, and per-frame dimensions under PIL pixel cap."""
+    try:
+        with pil_image_limit(config.max_image_pixels):
+            with Image.open(path) as img:
+                width, height = img.size
+                _validate_frame_dimensions(width, height, config.max_image_pixels, path.name)
+                frames_total = int(getattr(img, "n_frames", 1) or 1)
+                channels = 4 if img.mode in _PALETTE_MODES else len(img.getbands())
+                img.verify()
+
+            # Re-open and decode first frame raster to detect mid-stream truncation,
+            # and verify dimensions of all subsequent frames up to config.max_frames.
+            with Image.open(path) as img_check:
+                img_check.load()
+                if frames_total > 1:
+                    for frame_idx, frame in enumerate(ImageSequence.Iterator(img_check)):
+                        if frame_idx >= config.max_frames:
+                            break
+                        fw, fh = frame.size
+                        _validate_frame_dimensions(fw, fh, config.max_image_pixels, path.name, frame_idx=frame_idx)
+    except Image.DecompressionBombError as exc:
+        raise ValidationError(
+            f"Rejected potential decompression bomb in {path.name}: {exc}",
+            error_code="IMAGE_DIMENSIONS_EXCEEDED",
+        ) from exc
+    except ValidationError:
+        raise
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, EOFError) as exc:
+        raise ValidationError(
+            f"Corrupted or truncated image stream in {path.name}: {exc}",
+            error_code="CORRUPTED_IMAGE_STREAM",
+        ) from exc
+    return width, height, channels, frames_total
+
+
 def validate_image_file(image_path: str | Path, config: ScanConfig) -> ValidatedAsset:
     """Validate existence, size bounds, magic bytes, polyglot safety, dimensions, and stream integrity."""
     path = Path(image_path)
@@ -196,37 +216,7 @@ def validate_image_file(image_path: str | Path, config: ScanConfig) -> Validated
             error_code="UNSUPPORTED_IMAGE_FORMAT",
         )
 
-    try:
-        with pil_image_limit(config.max_image_pixels):
-            with Image.open(path) as img:
-                width, height = img.size
-                _validate_frame_dimensions(width, height, config.max_image_pixels, path.name)
-                frames_total = int(getattr(img, "n_frames", 1) or 1)
-                channels = _CHANNEL_MAP.get(img.mode, len(img.getbands()))
-                img.verify()
-
-            # Re-open and decode first frame raster to detect mid-stream truncation,
-            # and verify dimensions of all subsequent frames up to config.max_frames.
-            with Image.open(path) as img_check:
-                img_check.load()
-                if frames_total > 1:
-                    for frame_idx, frame in enumerate(ImageSequence.Iterator(img_check)):
-                        if frame_idx >= config.max_frames:
-                            break
-                        fw, fh = frame.size
-                        _validate_frame_dimensions(fw, fh, config.max_image_pixels, path.name, frame_idx=frame_idx)
-    except Image.DecompressionBombError as exc:
-        raise ValidationError(
-            f"Rejected potential decompression bomb in {path.name}: {exc}",
-            error_code="IMAGE_DIMENSIONS_EXCEEDED",
-        ) from exc
-    except ValidationError:
-        raise
-    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, EOFError) as exc:
-        raise ValidationError(
-            f"Corrupted or truncated image stream in {path.name}: {exc}",
-            error_code="CORRUPTED_IMAGE_STREAM",
-        ) from exc
+    width, height, channels, frames_total = _verify_image_stream(path, config)
 
     logger.debug(
         "Validated %s (%s, %dx%d, %d ch, %d frames)",

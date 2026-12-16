@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from html.parser import HTMLParser
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -57,3 +59,53 @@ def synthetic_fixtures(
         return existing
     temp_dir = tmp_path_factory.mktemp("pixel_guard_images")
     return generate_all_test_images(temp_dir)
+
+
+def parse_theme_selector(html: str) -> dict[str, Any]:
+    """Parse the .theme-selector container, its text nodes, child <button>s, and <svg> icons."""
+
+    class _ThemeSelectorParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.found = False
+            self.depth = 0
+            self.text_parts: list[str] = []
+            self.buttons: list[dict[str, Any]] = []
+            self._active_btn: dict[str, Any] | None = None
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attr_map = {k: (v or "") for k, v in attrs}
+            if not self.found and tag == "div" and "theme-selector" in attr_map.get("class", "").split():
+                self.found = True
+                self.depth = 1
+                return
+            if self.depth == 0:
+                return
+            self.depth += 1
+            if tag == "button":
+                self._active_btn = {"attrs": attr_map, "text": "", "svgs": []}
+                self.buttons.append(self._active_btn)
+            elif tag == "svg" and self._active_btn is not None:
+                self._active_btn["svgs"].append(attr_map)
+
+        def handle_endtag(self, tag: str) -> None:
+            if self.depth == 0:
+                return
+            if tag == "button":
+                self._active_btn = None
+            self.depth -= 1
+
+        def handle_data(self, data: str) -> None:
+            if self.depth == 0:
+                return
+            self.text_parts.append(data)
+            if self._active_btn is not None:
+                self._active_btn["text"] += data
+
+    parser = _ThemeSelectorParser()
+    parser.feed(html)
+    return {
+        "found": parser.found,
+        "text": "".join(parser.text_parts).strip(),
+        "buttons": parser.buttons,
+    }

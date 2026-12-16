@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,42 +18,68 @@ from .validator import pil_image_limit
 
 logger = logging.getLogger("pixel_guard.preprocessor")
 
+_KERNEL_3X3 = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+_KERNEL_13X13 = cv2.getStructuringElement(cv2.MORPH_RECT, (13, 13))
+_KERNEL_25X25 = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25))
+_KERNEL_16X3 = cv2.getStructuringElement(cv2.MORPH_RECT, (16, 3))
+_KERNEL_28X7 = cv2.getStructuringElement(cv2.MORPH_RECT, (28, 7))
+
+
+@dataclass(frozen=True)
+class _PassSpec:
+    pass_id: str
+    display_label: str
+    psm_modes: tuple[int, ...]
+
+
+_PASS_CONTRAST = _PassSpec("clahe_contrast", "Pass B (Local Median & Micro-Contrast Enhancement)", (6, 11))
+_PASS_CHROMA = _PassSpec("perceptual_chroma", "Pass C (CIE LAB Chrominance & HSV Saturation Isolation)", (6,))
+_PASS_ALPHA_PARTIAL = _PassSpec("alpha_partial", "Pass D (Alpha Channel Opacity Isolation)", (6, 11))
+_PASS_ALPHA_ZERO = _PassSpec("alpha_zero_rgb", "Pass D (Zero/Low-Alpha Raw RGB Extraction)", (6, 11))
+_PASS_EDGE = _PassSpec("edge_frequency", "Pass E (High-Pass Sobel/Laplacian Frequency Residual)", (6,))
+
 
 @dataclass(frozen=True)
 class ExtractedFrame:
-    """Native RGBA and white-composited RGB arrays for a distinct container page or frame."""
+    """Native RGBA (when alpha is present) and white-composited RGB arrays for a container page or frame."""
 
     frame_index: int
-    raw_rgba: np.ndarray        # uint8 (H, W, 4), preserving uncomposited RGB under alpha=0
-    composited_rgb: np.ndarray  # uint8 (H, W, 3), alpha-composited onto opaque white (#FFFFFF)
+    raw_rgba: np.ndarray | None  # uint8 (H, W, 4) when has_alpha_channel; None for opaque frames
+    composited_rgb: np.ndarray   # uint8 (H, W, 3), alpha-composited onto opaque white (#FFFFFF)
     has_alpha_channel: bool
     is_document_page: bool = False
 
 
-def _pil_frame_to_raw_rgba(frame: Image.Image) -> tuple[np.ndarray, bool]:
-    """Extract raw RGBA uint8 array without destroying RGB values beneath alpha=0 pixels."""
+def pil_frame_has_alpha(frame: Image.Image) -> bool:
+    """Return True if a PIL frame carries an explicit alpha or palette transparency channel."""
     mode = frame.mode
-    has_alpha = mode in {"RGBA", "LA", "PA"} or (mode == "P" and "transparency" in frame.info)
-    if mode == "RGBA":
-        rgba = np.array(frame, dtype=np.uint8)
-    else:
-        converted = frame.convert("RGBA")
-        rgba = np.array(converted, dtype=np.uint8)
-    return rgba, has_alpha
+    return mode in {"RGBA", "LA", "PA"} or (mode == "P" and "transparency" in frame.info)
+
+
+def pil_frame_to_raw_rgba(frame: Image.Image) -> tuple[np.ndarray, bool]:
+    """Extract raw RGBA uint8 array without destroying RGB values beneath alpha=0 pixels."""
+    has_alpha = pil_frame_has_alpha(frame)
+    converted = frame if frame.mode == "RGBA" else frame.convert("RGBA")
+    return np.array(converted, dtype=np.uint8), has_alpha
 
 
 def composite_rgba_on_white(rgba: np.ndarray) -> np.ndarray:
     """Alpha-composite an RGBA uint8 image onto an opaque #FFFFFF background."""
     if int(rgba[:, :, 3].min()) == 255:
         return rgba[:, :, :3].copy()
-    alpha = rgba[:, :, 3:4].astype(np.float32) / 255.0
-    comp = rgba[:, :, :3].astype(np.float32)
-    comp -= 255.0
-    comp *= alpha
-    comp += 255.0
-    np.rint(comp, out=comp)
-    np.clip(comp, 0.0, 255.0, out=comp)
-    return comp.astype(np.uint8)
+    h, w = rgba.shape[:2]
+    white_bg = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+    return np.array(
+        Image.alpha_composite(white_bg, Image.fromarray(rgba, mode="RGBA")).convert("RGB"),
+        dtype=np.uint8,
+    )
+
+
+def _is_static_hold_frame(prev_gray: np.ndarray | None, gray: np.ndarray, threshold: float) -> bool:
+    if prev_gray is None or prev_gray.shape != gray.shape:
+        return False
+    diff_arr = cv2.absdiff(prev_gray, gray)
+    return float(np.mean(diff_arr)) < threshold and int(diff_arr.max()) < 3
 
 
 def extract_distinct_frames(image_path: str | Path, config: ScanConfig) -> list[ExtractedFrame]:
@@ -84,15 +112,19 @@ def extract_distinct_frames(image_path: str | Path, config: ScanConfig) -> list[
                             error_code="IMAGE_DIMENSIONS_EXCEEDED",
                         )
 
-                    rgba, has_alpha = _pil_frame_to_raw_rgba(raw_frame)
-                    comp_rgb = composite_rgba_on_white(rgba) if has_alpha else rgba[:, :, :3].copy()
+                    if pil_frame_has_alpha(raw_frame):
+                        rgba, has_alpha = pil_frame_to_raw_rgba(raw_frame)
+                        comp_rgb = composite_rgba_on_white(rgba)
+                    else:
+                        has_alpha = False
+                        rgba = None
+                        rgb_img = raw_frame if raw_frame.mode == "RGB" else raw_frame.convert("RGB")
+                        comp_rgb = np.array(rgb_img, dtype=np.uint8)
 
                     if needs_frame_diff:
                         gray = cv2.cvtColor(comp_rgb, cv2.COLOR_RGB2GRAY)
-                        if prev_gray is not None and prev_gray.shape == gray.shape:
-                            diff_arr = cv2.absdiff(prev_gray, gray)
-                            if float(np.mean(diff_arr)) < config.frame_diff_threshold and int(diff_arr.max()) < 3:
-                                continue
+                        if _is_static_hold_frame(prev_gray, gray, config.frame_diff_threshold):
+                            continue
                         prev_gray = gray
 
                     frames.append(
@@ -111,6 +143,27 @@ def extract_distinct_frames(image_path: str | Path, config: ScanConfig) -> list[
         ) from exc
 
     return frames
+
+
+def _uint8_hist_stats(arr: np.ndarray, mask: np.ndarray | None = None) -> tuple[float, int, int, int]:
+    """Compute exact (median, count, min_val, max_val) for a uint8 2D array via 256-bin OpenCV histogram."""
+    hist = cv2.calcHist([arr], [0], mask, [256], [0, 256]).ravel().astype(np.int64)
+    total = int(hist.sum())
+    if total == 0:
+        return 0.0, 0, 0, 0
+    nz = np.flatnonzero(hist)
+    cdf = np.cumsum(hist)
+    lo = int(np.searchsorted(cdf, (total - 1) // 2 + 1, side="left"))
+    hi = int(np.searchsorted(cdf, total // 2 + 1, side="left"))
+    return 0.5 * (lo + hi), total, int(nz[0]), int(nz[-1])
+
+
+def _has_chromatic_variance(rgb: np.ndarray) -> bool:
+    """Short-circuiting check for non-grayscale content (max channel delta >= 3)."""
+    return (
+        int(cv2.absdiff(rgb[:, :, 0], rgb[:, :, 1]).max()) >= 3
+        or int(cv2.absdiff(rgb[:, :, 1], rgb[:, :, 2]).max()) >= 3
+    )
 
 
 def _morphological_deviation(channel: np.ndarray, kernel_size: int = 35) -> np.ndarray:
@@ -134,15 +187,18 @@ def _amplify_deviation_to_ocr_surface(
     envelope_source: np.ndarray | None = None,
 ) -> np.ndarray:
     """Locally normalize stroke deviations by local peak envelope to preserve anti-aliasing."""
-    env_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25))
     peak_input = envelope_source if envelope_source is not None else deviation
-    local_peak = cv2.dilate(peak_input, env_kernel).astype(np.float32)
-    denom = np.maximum(local_peak, noise_floor)
+    denom = cv2.dilate(peak_input, _KERNEL_25X25).astype(np.float32)
+    np.maximum(denom, np.float32(noise_floor), out=denom)
     dev_f = deviation.astype(np.float32)
     if min_cut > 0.0:
-        dev_f = np.where(dev_f < min_cut, 0.0, dev_f)
-    ratio = np.clip(dev_f / denom, 0.0, 1.0)
-    return np.clip(np.rint(255.0 * (1.0 - ratio)), 0, 255).astype(np.uint8)
+        dev_f[deviation < min_cut] = np.float32(0.0)
+    np.divide(dev_f, denom, out=dev_f)
+    np.clip(dev_f, np.float32(0.0), np.float32(1.0), out=dev_f)
+    np.subtract(np.float32(1.0), dev_f, out=dev_f)
+    dev_f *= np.float32(255.0)
+    np.rint(dev_f, out=dev_f)
+    return dev_f.astype(np.uint8)
 
 
 def _despeckle_deviation(
@@ -151,17 +207,12 @@ def _despeckle_deviation(
     min_area: int = 4,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Suppress isolated sub-glyph noise speckles while preserving anti-aliased stroke halos."""
-    seed_bin = (deviation >= min_val).astype(np.uint8) * 255
-    nz = int(np.count_nonzero(seed_bin))
-    if nz < min_area:
+    _, seed_bin = cv2.threshold(deviation, min_val - 1, 255, cv2.THRESH_BINARY)
+    if int(np.count_nonzero(seed_bin)) < min_area:
         empty = np.zeros_like(deviation, dtype=np.uint8)
         return empty, empty
 
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(seed_bin, connectivity=8)
-    if num_labels <= 1:
-        empty = np.zeros_like(deviation, dtype=np.uint8)
-        return empty, empty
-
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(seed_bin, connectivity=8)
     areas = stats[:, cv2.CC_STAT_AREA]
     valid_lut = (areas >= min_area).astype(np.uint8) * 255
     valid_lut[0] = 0
@@ -170,9 +221,8 @@ def _despeckle_deviation(
         empty = np.zeros_like(deviation, dtype=np.uint8)
         return empty, empty
 
-    halo_k = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    halo_mask = cv2.dilate(clean_bin, halo_k, iterations=1)
-    cleaned_dev = np.where(halo_mask > 0, deviation, 0).astype(np.uint8)
+    halo_mask = cv2.dilate(clean_bin, _KERNEL_3X3, iterations=1)
+    cleaned_dev = cv2.bitwise_and(deviation, halo_mask)
     return cleaned_dev, clean_bin
 
 
@@ -188,12 +238,34 @@ def extract_low_alpha_rgb_deviation(
     if not bool(np.any(low_alpha_mask)):
         return None
     raw_gray = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2GRAY)
-    masked_vals = raw_gray[low_alpha_mask]
-    if masked_vals.size <= 16 or (int(masked_vals.max()) - int(masked_vals.min())) < min_span:
+    med, count, min_v, max_v = _uint8_hist_stats(raw_gray, mask=low_alpha_mask.view(np.uint8))
+    if count <= 16 or (max_v - min_v) < min_span:
         return None
-    bg_fill = int(np.median(masked_vals))
-    isolated_raw = np.where(low_alpha_mask, raw_gray, bg_fill).astype(np.uint8)
-    return _morphological_deviation(isolated_raw, kernel_size=kernel_size)
+    raw_gray[~low_alpha_mask] = int(med)
+    return _morphological_deviation(raw_gray, kernel_size=kernel_size)
+
+
+def build_reveal_surface(frame_pixels: np.ndarray, has_alpha: bool) -> np.ndarray:
+    """Synthesize a single high-contrast grayscale Reveal surface across luminance, chroma, and alpha."""
+    comp_rgb = composite_rgba_on_white(frame_pixels) if has_alpha else frame_pixels
+    gray = cv2.cvtColor(comp_rgb, cv2.COLOR_RGB2GRAY)
+    layers: list[np.ndarray] = [_morphological_deviation(gray, kernel_size=35)]
+
+    if _has_chromatic_variance(comp_rgb):
+        _, a_ch, b_ch = cv2.split(cv2.cvtColor(comp_rgb, cv2.COLOR_RGB2LAB))
+        layers.append(_morphological_deviation(a_ch, kernel_size=35))
+        layers.append(_morphological_deviation(b_ch, kernel_size=35))
+
+    if has_alpha:
+        alpha = frame_pixels[:, :, 3]
+        if int(alpha.max()) - int(alpha.min()) >= 2:
+            layers.append(_morphological_deviation(alpha, kernel_size=35))
+        low_alpha_dev = extract_low_alpha_rgb_deviation(frame_pixels, alpha_cutoff=77, min_span=2, kernel_size=35)
+        if low_alpha_dev is not None:
+            layers.append(low_alpha_dev)
+
+    combined_dev = np.maximum.reduce(layers)
+    return _amplify_deviation_to_ocr_surface(combined_dev, noise_floor=2.5, min_cut=1.0)
 
 
 def _merge_overlapping_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
@@ -230,86 +302,126 @@ def _merge_overlapping_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tup
     return out
 
 
+def _connected_padded_boxes(
+    binary: np.ndarray,
+    kernel: np.ndarray,
+    pad_x: int,
+    pad_y: int,
+    predicate: Callable[[int, int], bool],
+) -> list[tuple[int, int, int, int]]:
+    """Dilate a binary mask and extract clamped, padded bounding boxes passing predicate(w, h)."""
+    img_h, img_w = binary.shape[:2]
+    merged = cv2.dilate(binary, kernel, iterations=1)
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(merged, connectivity=8)
+
+    boxes: list[tuple[int, int, int, int]] = []
+    for idx in range(1, num_labels):
+        w = int(stats[idx, cv2.CC_STAT_WIDTH])
+        h = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        if not predicate(w, h):
+            continue
+        x = int(stats[idx, cv2.CC_STAT_LEFT])
+        y = int(stats[idx, cv2.CC_STAT_TOP])
+        bx = max(0, x - pad_x)
+        by = max(0, y - pad_y)
+        bw = min(img_w - bx, w + 2 * pad_x)
+        bh = min(img_h - by, h + 2 * pad_y)
+        boxes.append((bx, by, bw, bh))
+    return boxes
+
+
 def _build_anomaly_pass_images(
     surface: np.ndarray,
     clean_bin: np.ndarray,
     work_scale: float,
-    pass_id: str,
-    display_label: str,
-    channel_group: str,
+    spec: _PassSpec,
     frame_index: int,
-    psm_modes: tuple[int, ...],
 ) -> list[PassImage]:
     """Emit tight ROI-cropped PassImages around surviving anomaly clusters or skip empty passes."""
     if int(np.count_nonzero(clean_bin)) < 10:
         return []
 
-    work_h, work_w = surface.shape[:2]
-    horiz_k = cv2.getStructuringElement(cv2.MORPH_RECT, (28, 7))
-    merged = cv2.dilate(clean_bin, horiz_k, iterations=1)
-    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(merged, connectivity=8)
-
-    raw_boxes: list[tuple[int, int, int, int]] = []
-    for idx in range(1, num_labels):
-        x = int(stats[idx, cv2.CC_STAT_LEFT])
-        y = int(stats[idx, cv2.CC_STAT_TOP])
-        w = int(stats[idx, cv2.CC_STAT_WIDTH])
-        h = int(stats[idx, cv2.CC_STAT_HEIGHT])
-        if w >= 14 and h >= 4:
-            pad_x = 18
-            pad_y = 12
-            bx = max(0, x - pad_x)
-            by = max(0, y - pad_y)
-            bw = min(work_w - bx, w + 2 * pad_x)
-            bh = min(work_h - by, h + 2 * pad_y)
-            raw_boxes.append((bx, by, bw, bh))
-
+    raw_boxes = _connected_padded_boxes(
+        clean_bin,
+        _KERNEL_28X7,
+        pad_x=18,
+        pad_y=12,
+        predicate=lambda w, h: w >= 14 and h >= 4,
+    )
     if not raw_boxes:
         return []
 
+    work_h, work_w = surface.shape[:2]
     boxes = _merge_overlapping_boxes(raw_boxes)
     total_box_area = sum(bw * bh for _, _, bw, bh in boxes)
-    if len(boxes) <= 6 and total_box_area < int(0.50 * work_w * work_h):
-        border = 12
-        roi_passes: list[PassImage] = []
-        roi_psms = (6, 11) if (len(boxes) == 1 and 11 in psm_modes) else (6,)
-        for bx, by, bw, bh in boxes:
-            crop = surface[by : by + bh, bx : bx + bw]
-            padded = cv2.copyMakeBorder(
-                crop,
-                border,
-                border,
-                border,
-                border,
-                cv2.BORDER_CONSTANT,
-                value=255,
+    if len(boxes) > 6 or total_box_area >= int(0.50 * work_w * work_h):
+        return [
+            PassImage(
+                pass_id=spec.pass_id,
+                display_label=spec.display_label,
+                frame_index=frame_index,
+                image=surface,
+                scale_factor=work_scale,
+                psm_modes=spec.psm_modes,
             )
-            roi_passes.append(
-                PassImage(
-                    pass_id=pass_id,
-                    display_label=display_label,
-                    channel_group=channel_group,
-                    frame_index=frame_index,
-                    image=padded,
-                    scale_factor=work_scale,
-                    offset_x=int(round((bx - border) / work_scale)),
-                    offset_y=int(round((by - border) / work_scale)),
-                    psm_modes=roi_psms,
-                )
-            )
-        return roi_passes
+        ]
 
-    return [
-        PassImage(
-            pass_id=pass_id,
-            display_label=display_label,
-            channel_group=channel_group,
-            frame_index=frame_index,
-            image=surface,
-            scale_factor=work_scale,
-            psm_modes=psm_modes,
+    border = 12
+    roi_psms = (6, 11) if (len(boxes) == 1 and 11 in spec.psm_modes) else (6,)
+    roi_passes: list[PassImage] = []
+    for bx, by, bw, bh in boxes:
+        crop = surface[by : by + bh, bx : bx + bw]
+        padded = cv2.copyMakeBorder(
+            crop,
+            border,
+            border,
+            border,
+            border,
+            cv2.BORDER_CONSTANT,
+            value=255,
         )
-    ]
+        roi_passes.append(
+            PassImage(
+                pass_id=spec.pass_id,
+                display_label=spec.display_label,
+                frame_index=frame_index,
+                image=padded,
+                scale_factor=work_scale,
+                offset_x=int(round((bx - border) / work_scale)),
+                offset_y=int(round((by - border) / work_scale)),
+                psm_modes=roi_psms,
+            )
+        )
+    return roi_passes
+
+
+def _emit_deviation_passes(
+    raw_dev: np.ndarray,
+    *,
+    work_scale: float,
+    spec: _PassSpec,
+    frame_index: int,
+    min_val: int,
+    min_area: int,
+    noise_floor: float,
+    exclude_mask: np.ndarray | None = None,
+    use_raw_envelope: bool = False,
+    surface_cutoff: int | None = None,
+) -> list[PassImage]:
+    """Despeckle, locally normalize, optionally surface-gate, and emit anomaly OCR PassImages."""
+    masked_dev = np.where(exclude_mask, 0, raw_dev) if exclude_mask is not None else raw_dev
+    cleaned_dev, clean_bin = _despeckle_deviation(masked_dev, min_val=min_val, min_area=min_area)
+    if int(cleaned_dev.max()) < min_val:
+        return []
+    surface = _amplify_deviation_to_ocr_surface(
+        cleaned_dev,
+        noise_floor=noise_floor,
+        envelope_source=raw_dev if use_raw_envelope else None,
+    )
+    if surface_cutoff is not None:
+        _, active_mask = cv2.threshold(surface, surface_cutoff, 255, cv2.THRESH_BINARY_INV)
+        clean_bin = cv2.bitwise_and(clean_bin, active_mask)
+    return _build_anomaly_pass_images(surface, clean_bin, work_scale, spec, frame_index)
 
 
 def _extract_micro_text_rois(
@@ -318,33 +430,18 @@ def _extract_micro_text_rois(
     max_h: int = 9,
 ) -> list[tuple[int, int, int, int]]:
     """Locate horizontal ROI clusters containing micro-glyph connected components (2px-9px tall)."""
-    img_h, img_w = deviation.shape[:2]
     _, binary = _despeckle_deviation(deviation, min_val=10, min_area=3)
     if int(np.count_nonzero(binary)) < 10:
         return []
 
-    # Merge horizontally adjacent micro-characters into word/line blobs
-    horiz_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (16, 3))
-    merged = cv2.dilate(binary, horiz_kernel, iterations=1)
-    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(merged, connectivity=8)
-
-    rois: list[tuple[int, int, int, int]] = []
-    for label_idx in range(1, num_labels):
-        x = int(stats[label_idx, cv2.CC_STAT_LEFT])
-        y = int(stats[label_idx, cv2.CC_STAT_TOP])
-        w = int(stats[label_idx, cv2.CC_STAT_WIDTH])
-        h = int(stats[label_idx, cv2.CC_STAT_HEIGHT])
-
-        # Merged height adds up to +2px from the 3px vertical kernel
-        if (min_h <= h <= max_h + 3) and w >= 16 and (w / max(1, h)) >= 2.2:
-            pad_x = 12
-            pad_y = 6
-            rx = max(0, x - pad_x)
-            ry = max(0, y - pad_y)
-            rw = min(img_w - rx, w + 2 * pad_x)
-            rh = min(img_h - ry, h + 2 * pad_y)
-            rois.append((rx, ry, rw, rh))
-
+    # Merged height adds up to +2px from the 3px vertical kernel
+    rois = _connected_padded_boxes(
+        binary,
+        _KERNEL_16X3,
+        pad_x=12,
+        pad_y=6,
+        predicate=lambda w, h: (min_h <= h <= max_h + 3) and w >= 16 and (w / max(1, h)) >= 2.2,
+    )
     rois.sort(key=lambda r: r[2] * r[3], reverse=True)
     return rois[:6]
 
@@ -353,12 +450,13 @@ def _build_visible_stroke_masks(work_dev: np.ndarray | None) -> tuple[np.ndarray
     """Build dilated masks covering high-contrast strokes (and 8x8 DCT ringing halos) for enhanced passes."""
     if work_dev is None:
         return None, None
-    vis_raw = (work_dev >= 40).astype(np.uint8) * 255
+    _, vis_raw = cv2.threshold(work_dev, 39, 255, cv2.THRESH_BINARY)
     if not bool(np.any(vis_raw)):
         return None, None
-    vis_stroke_mask = cv2.dilate(vis_raw, cv2.getStructuringElement(cv2.MORPH_RECT, (13, 13)), iterations=1) > 0
-    vis_edge_mask = cv2.dilate(vis_raw, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15)), iterations=1) > 0
-    return vis_stroke_mask, vis_edge_mask
+    # Minkowski sum identity: rect(13x13) dilated by rect(3x3) == rect(15x15)
+    vis_13 = cv2.dilate(vis_raw, _KERNEL_13X13, iterations=1)
+    vis_15 = cv2.dilate(vis_13, _KERNEL_3X3, iterations=1)
+    return vis_13 > 0, vis_15 > 0
 
 
 def _build_micro_text_passes(native_dev: np.ndarray | None, frame_index: int, config: ScanConfig) -> list[PassImage]:
@@ -378,7 +476,6 @@ def _build_micro_text_passes(native_dev: np.ndarray | None, frame_index: int, co
             PassImage(
                 pass_id="micro_upscale",
                 display_label="Pass F (4x Cubic Micro-Text Upscale)",
-                channel_group="High-Pass",
                 frame_index=frame_index,
                 image=padded,
                 scale_factor=scale,
@@ -398,21 +495,17 @@ def _build_contrast_passes(
 ) -> list[PassImage]:
     if work_dev is None or int(work_dev.max()) < 2:
         return []
-    subtle_dev = np.where(vis_stroke_mask, 0, work_dev) if vis_stroke_mask is not None else work_dev
-    cleaned_dev, clean_bin = _despeckle_deviation(subtle_dev, min_val=3, min_area=6)
-    if int(cleaned_dev.max()) < 3:
-        return []
-    micro_contrast = _amplify_deviation_to_ocr_surface(cleaned_dev, noise_floor=2.5, envelope_source=work_dev)
-    active_bin = np.where(micro_contrast <= 220, clean_bin, 0).astype(np.uint8)
-    return _build_anomaly_pass_images(
-        surface=micro_contrast,
-        clean_bin=active_bin,
+    return _emit_deviation_passes(
+        work_dev,
         work_scale=work_scale,
-        pass_id="clahe_contrast",
-        display_label="Pass B (Local Median & Micro-Contrast Enhancement)",
-        channel_group="CLAHE",
+        spec=_PASS_CONTRAST,
         frame_index=frame_index,
-        psm_modes=(6, 11),
+        min_val=3,
+        min_area=6,
+        noise_floor=2.5,
+        exclude_mask=vis_stroke_mask,
+        use_raw_envelope=True,
+        surface_cutoff=220,
     )
 
 
@@ -422,37 +515,25 @@ def _build_chroma_passes(
     work_scale: float,
     frame_index: int,
 ) -> list[PassImage]:
-    rgb_diff = np.maximum(
-        cv2.absdiff(work_rgb[:, :, 0], work_rgb[:, :, 1]),
-        cv2.absdiff(work_rgb[:, :, 1], work_rgb[:, :, 2]),
-    )
-    if int(rgb_diff.max()) < 3:
+    if not _has_chromatic_variance(work_rgb):
         return []
-    lab = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2LAB)
-    dev_a = _morphological_deviation(lab[:, :, 1], kernel_size=35)
-    dev_b = _morphological_deviation(lab[:, :, 2], kernel_size=35)
-    hsv = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2HSV)
-    dev_s = _morphological_deviation(hsv[:, :, 1], kernel_size=35)
+    _, a_ch, b_ch = cv2.split(cv2.cvtColor(work_rgb, cv2.COLOR_RGB2LAB))
+    dev_a = _morphological_deviation(a_ch, kernel_size=35)
+    dev_b = _morphological_deviation(b_ch, kernel_size=35)
+    _, s_ch, _ = cv2.split(cv2.cvtColor(work_rgb, cv2.COLOR_RGB2HSV))
+    dev_s = _morphological_deviation(s_ch, kernel_size=35)
     raw_chroma_dev = np.maximum(np.maximum(dev_a, dev_b), dev_s // 2)
-    chroma_dev = np.where(vis_stroke_mask, 0, raw_chroma_dev) if vis_stroke_mask is not None else raw_chroma_dev
-    cleaned_chroma, chroma_bin = _despeckle_deviation(chroma_dev, min_val=3, min_area=5)
-    if int(cleaned_chroma.max()) < 3:
-        return []
-    chroma_surface = _amplify_deviation_to_ocr_surface(
-        cleaned_chroma,
-        noise_floor=2.5,
-        envelope_source=raw_chroma_dev,
-    )
-    active_chroma_bin = np.where(chroma_surface <= 220, chroma_bin, 0).astype(np.uint8)
-    return _build_anomaly_pass_images(
-        surface=chroma_surface,
-        clean_bin=active_chroma_bin,
+    return _emit_deviation_passes(
+        raw_chroma_dev,
         work_scale=work_scale,
-        pass_id="perceptual_chroma",
-        display_label="Pass C (CIE LAB Chrominance & HSV Saturation Isolation)",
-        channel_group="LAB/HSV",
+        spec=_PASS_CHROMA,
         frame_index=frame_index,
-        psm_modes=(6,),
+        min_val=3,
+        min_area=5,
+        noise_floor=2.5,
+        exclude_mask=vis_stroke_mask,
+        use_raw_envelope=True,
+        surface_cutoff=220,
     )
 
 
@@ -468,42 +549,53 @@ def _build_alpha_passes(
     # D1: Partial or modulated alpha mask
     if int(alpha.max()) - int(alpha.min()) >= 2:
         alpha_dev = _morphological_deviation(alpha, kernel_size=35)
-        cleaned_alpha, alpha_bin = _despeckle_deviation(alpha_dev, min_val=2, min_area=4)
-        if int(cleaned_alpha.max()) >= 2:
-            alpha_mask_surface = _amplify_deviation_to_ocr_surface(cleaned_alpha, noise_floor=2.0)
-            out.extend(
-                _build_anomaly_pass_images(
-                    surface=alpha_mask_surface,
-                    clean_bin=alpha_bin,
-                    work_scale=work_scale,
-                    pass_id="alpha_partial",
-                    display_label="Pass D (Alpha Channel Opacity Isolation)",
-                    channel_group="Alpha",
-                    frame_index=frame_index,
-                    psm_modes=(6, 11),
-                )
+        out.extend(
+            _emit_deviation_passes(
+                alpha_dev,
+                work_scale=work_scale,
+                spec=_PASS_ALPHA_PARTIAL,
+                frame_index=frame_index,
+                min_val=2,
+                min_area=4,
+                noise_floor=2.0,
             )
+        )
 
     # D2: Uncomposited raw RGB hidden beneath low/zero alpha (alpha < threshold)
     low_alpha_cutoff = int(round(config.alpha_opacity_threshold * 255.0))
     raw_dev = extract_low_alpha_rgb_deviation(work_rgba, alpha_cutoff=low_alpha_cutoff, min_span=3, kernel_size=35)
     if raw_dev is not None:
-        cleaned_raw, raw_bin = _despeckle_deviation(raw_dev, min_val=2, min_area=4)
-        if int(cleaned_raw.max()) >= 2:
-            zero_alpha_surface = _amplify_deviation_to_ocr_surface(cleaned_raw, noise_floor=2.5)
-            out.extend(
-                _build_anomaly_pass_images(
-                    surface=zero_alpha_surface,
-                    clean_bin=raw_bin,
-                    work_scale=work_scale,
-                    pass_id="alpha_zero_rgb",
-                    display_label="Pass D (Zero/Low-Alpha Raw RGB Extraction)",
-                    channel_group="Alpha",
-                    frame_index=frame_index,
-                    psm_modes=(6, 11),
-                )
+        out.extend(
+            _emit_deviation_passes(
+                raw_dev,
+                work_scale=work_scale,
+                spec=_PASS_ALPHA_ZERO,
+                frame_index=frame_index,
+                min_val=2,
+                min_area=4,
+                noise_floor=2.5,
             )
+        )
     return out
+
+
+def _upper_percentile_above_floor(arr: np.ndarray, q: float, floor: float) -> float | None:
+    """Compute exact linear-interpolated percentile q if >= floor, else return None without full partition."""
+    n = arr.size
+    pos = (q / 100.0) * (n - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    high = arr[arr >= floor]
+    below = n - high.size
+    if hi < below:
+        return None
+    if lo < below:
+        return float(np.percentile(arr, q))
+    kth = [lo - below] if lo == hi else [lo - below, hi - below]
+    part = np.partition(high, kth)
+    if lo == hi:
+        return float(part[lo - below])
+    return float(part[lo - below] + (pos - lo) * (part[hi - below] - part[lo - below]))
 
 
 def _build_edge_passes(
@@ -523,26 +615,93 @@ def _build_edge_passes(
     max_grad = float(grad_mag.max())
     if max_grad < 24.0:
         return []
-    p99 = float(np.percentile(grad_mag, 99.5))
-    if p99 < 4.0 and max_grad < 28.0:
-        return []
-    denom = max(p99, 16.0)
-    scaled_edge = np.clip((grad_mag / denom) * 255.0, 0.0, 255.0).astype(np.uint8)
+    floor = 4.0 if max_grad < 28.0 else 16.0
+    p99 = _upper_percentile_above_floor(grad_mag, 99.5, floor)
+    if p99 is None:
+        if max_grad < 28.0:
+            return []
+        denom = 16.0
+    else:
+        denom = max(p99, 16.0)
+    grad_mag *= np.float32(255.0 / denom)
+    np.clip(grad_mag, np.float32(0.0), np.float32(255.0), out=grad_mag)
+    scaled_edge = grad_mag.astype(np.uint8)
     cleaned_edge, edge_bin = _despeckle_deviation(scaled_edge, min_val=110, min_area=12)
     if int(cleaned_edge.max()) < 110:
         return []
-    close_k = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    edge_surface = 255 - cv2.morphologyEx(cleaned_edge, cv2.MORPH_CLOSE, close_k)
-    return _build_anomaly_pass_images(
-        surface=edge_surface,
-        clean_bin=edge_bin,
-        work_scale=work_scale,
-        pass_id="edge_frequency",
-        display_label="Pass E (High-Pass Sobel/Laplacian Frequency Residual)",
-        channel_group="High-Pass",
-        frame_index=frame_index,
-        psm_modes=(6,),
+    edge_surface = 255 - cv2.morphologyEx(cleaned_edge, cv2.MORPH_CLOSE, _KERNEL_3X3)
+    return _build_anomaly_pass_images(edge_surface, edge_bin, work_scale, _PASS_EDGE, frame_index)
+
+
+def _generate_frame_passes(frame: ExtractedFrame, config: ScanConfig) -> list[PassImage]:
+    """Generate smart-gated CV passes for a single distinct frame."""
+    passes: list[PassImage] = []
+    f_idx = frame.frame_index
+    comp_rgb = frame.composited_rgb
+    orig_h, orig_w = comp_rgb.shape[:2]
+
+    # Downscale oversized full-frame passes to config.max_ocr_dimension while mapping bboxes back to 1x
+    max_dim = max(orig_h, orig_w)
+    work_scale = min(1.0, float(config.max_ocr_dimension) / float(max_dim)) if max_dim > 0 else 1.0
+    if work_scale < 1.0:
+        work_w = max(1, int(round(orig_w * work_scale)))
+        work_h = max(1, int(round(orig_h * work_scale)))
+        work_rgb = cv2.resize(comp_rgb, (work_w, work_h), interpolation=cv2.INTER_AREA)
+        work_gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
+        native_gray = cv2.cvtColor(comp_rgb, cv2.COLOR_RGB2GRAY) if max_dim <= 4096 else None
+    else:
+        work_w, work_h = orig_w, orig_h
+        work_rgb = comp_rgb
+        work_gray = cv2.cvtColor(comp_rgb, cv2.COLOR_RGB2GRAY)
+        native_gray = work_gray
+
+    work_median, _, work_min, work_max = _uint8_hist_stats(work_gray)
+    span_src = native_gray if native_gray is not None else work_gray
+    gray_span = (
+        work_max - work_min
+        if span_src is work_gray
+        else int(span_src.max()) - int(span_src.min())
     )
+
+    work_dev = _morphological_deviation(work_gray, kernel_size=35) if gray_span >= 2 else None
+    if work_scale >= 1.0:
+        native_dev = work_dev
+    elif gray_span >= 2 and native_gray is not None:
+        native_dev = _morphological_deviation(native_gray, kernel_size=35)
+    else:
+        native_dev = None
+
+    # Pass A scheduled first so ThreadPoolExecutor starts full-frame baseline OCR immediately
+    if gray_span >= 15:
+        baseline_gray = (255 - work_gray) if work_median < 96.0 else work_gray
+        passes.append(
+            PassImage(
+                pass_id="baseline",
+                display_label="Pass A (Baseline RGB)",
+                frame_index=f_idx,
+                image=baseline_gray,
+                scale_factor=work_scale,
+                psm_modes=(6, 11),
+            )
+        )
+
+    # Pass F runs on native 1x pixels to preserve sub-8px micro-typography and flush border text
+    passes.extend(_build_micro_text_passes(native_dev, f_idx, config))
+
+    vis_stroke_mask, vis_edge_mask = _build_visible_stroke_masks(work_dev)
+    passes.extend(_build_contrast_passes(work_dev, vis_stroke_mask, work_scale, f_idx))
+    passes.extend(_build_chroma_passes(work_rgb, vis_stroke_mask, work_scale, f_idx))
+
+    if frame.has_alpha_channel and frame.raw_rgba is not None:
+        work_rgba = (
+            cv2.resize(frame.raw_rgba, (work_w, work_h), interpolation=cv2.INTER_AREA)
+            if work_scale < 1.0
+            else frame.raw_rgba
+        )
+        passes.extend(_build_alpha_passes(work_rgba, work_scale, f_idx, config))
+
+    passes.extend(_build_edge_passes(work_gray, gray_span, vis_edge_mask, work_scale, f_idx))
+    return passes
 
 
 def generate_vision_passes(
@@ -550,65 +709,8 @@ def generate_vision_passes(
     config: ScanConfig,
 ) -> tuple[list[PassImage], tuple[str, ...]]:
     """Generate smart-gated deterministic CV passes across all distinct frames."""
-    passes: list[PassImage] = []
     analyzed_channels = ("RGB", "CLAHE", "LAB/HSV", "Alpha", "High-Pass", "Metadata")
-
+    passes: list[PassImage] = []
     for frame in frames:
-        f_idx = frame.frame_index
-        comp_rgb = frame.composited_rgb
-        orig_h, orig_w = comp_rgb.shape[:2]
-        native_gray = cv2.cvtColor(comp_rgb, cv2.COLOR_RGB2GRAY)
-        gray_span = int(native_gray.max()) - int(native_gray.min())
-
-        # Downscale oversized full-frame passes to config.max_ocr_dimension while mapping bboxes back to 1x
-        max_dim = max(orig_h, orig_w)
-        work_scale = min(1.0, float(config.max_ocr_dimension) / float(max_dim)) if max_dim > 0 else 1.0
-        if work_scale < 1.0:
-            work_w = max(1, int(round(orig_w * work_scale)))
-            work_h = max(1, int(round(orig_h * work_scale)))
-            work_rgb = cv2.resize(comp_rgb, (work_w, work_h), interpolation=cv2.INTER_AREA)
-            work_gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
-        else:
-            work_w, work_h = orig_w, orig_h
-            work_rgb = comp_rgb
-            work_gray = native_gray
-
-        work_dev = _morphological_deviation(work_gray, kernel_size=35) if gray_span >= 2 else None
-        if work_scale < 1.0:
-            native_dev = _morphological_deviation(native_gray, kernel_size=35) if (gray_span >= 2 and max_dim <= 4096) else None
-        else:
-            native_dev = work_dev
-
-        # Pass A scheduled first so ThreadPoolExecutor starts full-frame baseline OCR immediately
-        if gray_span >= 15:
-            baseline_gray = (255 - work_gray) if float(np.median(work_gray)) < 96.0 else work_gray
-            passes.append(
-                PassImage(
-                    pass_id="baseline",
-                    display_label="Pass A (Baseline RGB)",
-                    channel_group="RGB",
-                    frame_index=f_idx,
-                    image=baseline_gray,
-                    scale_factor=work_scale,
-                    psm_modes=(6, 11),
-                )
-            )
-
-        # Pass F runs on native 1x pixels to preserve sub-8px micro-typography and flush border text
-        passes.extend(_build_micro_text_passes(native_dev, f_idx, config))
-
-        vis_stroke_mask, vis_edge_mask = _build_visible_stroke_masks(work_dev)
-        passes.extend(_build_contrast_passes(work_dev, vis_stroke_mask, work_scale, f_idx))
-        passes.extend(_build_chroma_passes(work_rgb, vis_stroke_mask, work_scale, f_idx))
-
-        if frame.has_alpha_channel:
-            work_rgba = (
-                cv2.resize(frame.raw_rgba, (work_w, work_h), interpolation=cv2.INTER_AREA)
-                if work_scale < 1.0
-                else frame.raw_rgba
-            )
-            passes.extend(_build_alpha_passes(work_rgba, work_scale, f_idx, config))
-
-        passes.extend(_build_edge_passes(work_gray, gray_span, vis_edge_mask, work_scale, f_idx))
-
+        passes.extend(_generate_frame_passes(frame, config))
     return passes, analyzed_channels

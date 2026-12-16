@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -21,7 +20,6 @@ from pixel_guard import (  # noqa: E402
     format_json_report,
     format_markdown_report,
     scan_image,
-    write_dashboard_file,
 )
 
 _INSPECT_IMAGE_TOOL_SPEC: dict[str, Any] = {
@@ -52,7 +50,7 @@ _INSPECT_IMAGE_TOOL_SPEC: dict[str, Any] = {
         },
     },
 }
-_ALLOWED_TOOL_ARGS: frozenset[str] = frozenset({"image_path", "output_format", "generate_dashboard"})
+_ALLOWED_TOOL_ARGS: frozenset[str] = frozenset(_INSPECT_IMAGE_TOOL_SPEC["inputSchema"]["properties"])
 
 
 def _jsonrpc_result(req_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -87,28 +85,13 @@ def inspect_image_security(
     cfg = ScanConfig.from_env()
     report = scan_image(image_path, config=cfg)
     if generate_dashboard:
-        target_dash = _dashboard.default_dashboard_path()
-        studio_url = f"http://127.0.0.1:{_dashboard.DEFAULT_STUDIO_PORT}"
-        enriched = _dashboard.attach_dashboard_previews(
+        _dashboard.sync_dashboard_and_studio(
             report,
+            dashboard_path=_dashboard.default_dashboard_path(),
+            port=_dashboard.DEFAULT_STUDIO_PORT,
             source_image_path=image_path,
             max_image_pixels=cfg.max_image_pixels,
-        )
-        if os.getenv("PIXEL_GUARD_NO_AUTO_DAEMON", "").strip().lower() not in {"1", "true", "yes"}:
-            live_url = _dashboard.ensure_studio_daemon(
-                enriched,
-                dashboard_path=target_dash,
-                source_image_path=image_path,
-                max_image_pixels=cfg.max_image_pixels,
-            )
-            if live_url:
-                studio_url = live_url
-        write_dashboard_file(
-            enriched,
-            output_path=target_dash,
-            studio_api_url=studio_url,
-            source_image_path=image_path,
-            max_image_pixels=cfg.max_image_pixels,
+            start_daemon=not _dashboard.is_auto_daemon_disabled(),
         )
 
     if fmt == "json":
