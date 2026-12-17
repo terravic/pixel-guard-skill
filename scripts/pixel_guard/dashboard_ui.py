@@ -1593,6 +1593,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       function applyNewScanReport(newReport) {
         state.uploadSeq = (state.uploadSeq || 0) + 1;
         state.isScanning = false;
+        setScanningBusy(false);
         exitPendingScanState();
         state.report = newReport;
         state.activeFrameIndex = 0;

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-eFYmTT13Dt8MsJ2oxiBh5izVzoA6UZQH020aqo0Fs6E='; style-src 'unsafe-inline'; img-src data:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*; object-src 'none'; base-uri 'none'; form-action 'none'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-5/u/jBk7kUE2sEcsmOcbYRijlNvNRUWJlJ0Fqke+OPw='; style-src 'unsafe-inline'; img-src data:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*; object-src 'none'; base-uri 'none'; form-action 'none'" />
   <title>Pixel Guard</title>
   <style>
     :root,
@@ -1589,6 +1589,7 @@
       function applyNewScanReport(newReport) {
         state.uploadSeq = (state.uploadSeq || 0) + 1;
         state.isScanning = false;
+        setScanningBusy(false);
         exitPendingScanState();
         state.report = newReport;
         state.activeFrameIndex = 0;

@@ -296,3 +296,118 @@ def test_pre_tool_hook_blocks_adversarial_images_and_allows_clean(
     )
     assert attack_img["decision"] == "deny"
     assert "CRITICAL INJECTION DETECTED" in attack_img["reason"]
+
+
+def test_dashboard_sse_update_during_upload_clears_busy_button_and_csp_matches(
+    project_root: Path,
+    synthetic_fixtures: dict[str, Path],
+) -> None:
+    """Verify SSE scan_update arriving before fetch resolves clears Load Image busy lock and dashboard.html CSP matches."""
+    import base64
+    import hashlib
+    import re
+    import shutil
+    import subprocess
+
+    from pixel_guard import render_dashboard_html
+
+    # 1. Committed root dashboard.html CSP SHA-256 hash matches its inline application script
+    committed_html = (project_root / "dashboard.html").read_text(encoding="utf-8")
+    m_csp = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]+)"', committed_html)
+    m_script = re.search(r'<script id="pixel-guard-app-script">(.*?)</script>', committed_html, re.DOTALL)
+    assert m_csp is not None and m_script is not None
+    expected_hash = base64.b64encode(hashlib.sha256(m_script.group(1).encode("utf-8")).digest()).decode("ascii")
+    assert f"'sha256-{expected_hash}'" in m_csp.group(1)
+
+    # 2. applyNewScanReport explicitly clears scanning busy state so SSE racing ahead of fetch cannot wedge Load Image
+    report = scan_image(synthetic_fixtures["clean_control"])
+    rendered = render_dashboard_html(report)
+    m_fn = re.search(r"function applyNewScanReport\(newReport\)\s*\{(.*?)\n\s*\}", rendered, re.DOTALL)
+    assert m_fn is not None
+    assert "setScanningBusy(false);" in m_fn.group(1)
+
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        return
+
+    js_harness = r"""
+const fs = require("fs");
+const html = fs.readFileSync(0, "utf8");
+const bundleText = html.match(/<script id="pixel-guard-empirical-bundle" type="application\/json">([\s\S]*?)<\/script>/)[1];
+const scriptText = html.match(/<script id="pixel-guard-app-script">([\s\S]*?)<\/script>/)[1];
+const sampleReport = JSON.parse(bundleText);
+
+const elements = new Map();
+function makeEl(id) {
+  return {
+    id,
+    textContent: id === "pixel-guard-empirical-bundle" ? bundleText : "",
+    innerHTML: "",
+    style: {},
+    attrs: {},
+    disabled: false,
+    files: [],
+    value: "",
+    classList: {
+      set: new Set(),
+      add(c) { this.set.add(c); },
+      remove(c) { this.set.delete(c); },
+      toggle(c, f) { if (f === undefined ? !this.set.has(c) : f) this.set.add(c); else this.set.delete(c); },
+      contains(c) { return this.set.has(c); }
+    },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    addEventListener(ev, fn) { (this.listeners = this.listeners || {})[ev] = fn; },
+    querySelectorAll() { return []; },
+  };
+}
+for (const m of html.matchAll(/\bid="([^"]+)"/g)) elements.set(m[1], makeEl(m[1]));
+
+global.window = { location: { protocol: "http:", origin: "http://127.0.0.1:18765" }, matchMedia: () => ({ matches: false, addEventListener() {} }) };
+global.localStorage = { store: {}, getItem(k) { return this.store[k] || null; }, setItem(k, v) { this.store[k] = v; } };
+global.navigator = { clipboard: { writeText() {} } };
+global.document = {
+  documentElement: makeEl("html"),
+  activeElement: null,
+  getElementById(id) { return elements.get(id) || null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+};
+let sseHandlers = {};
+global.EventSource = function(url) {
+  this.url = url;
+  this.addEventListener = (ev, fn) => { sseHandlers[ev] = fn; };
+};
+let resolveFetch;
+global.fetch = () => new Promise((res) => { resolveFetch = res; });
+
+eval(scriptText);
+
+const fi = elements.get("load-image-file-input");
+fi.files = [{ name: "next_scan.png" }];
+fi.listeners.change();
+if (!elements.get("load-image-btn").classList.contains("is-busy")) {
+  throw new Error("Expected load-image-btn to be busy during upload");
+}
+const incoming = Object.assign({}, sampleReport, { image_filename: "next_scan.png", sha256: "a".repeat(64) });
+sseHandlers.scan_update({ data: JSON.stringify(incoming) });
+resolveFetch({ ok: true, json: () => Promise.resolve(incoming) });
+setTimeout(() => {
+  if (elements.get("load-image-btn").classList.contains("is-busy")) {
+    throw new Error("load-image-btn remained deadlocked in is-busy after SSE update");
+  }
+  if (elements.get("load-image-btn-text").textContent !== "Load Image") {
+    throw new Error("Unexpected button label: " + elements.get("load-image-btn-text").textContent);
+  }
+}, 20);
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", js_harness],
+        input=rendered,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
