@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import struct
+import urllib.parse
 import xml.etree.ElementTree as ET
 import zlib
 from collections.abc import Callable, Mapping
@@ -74,22 +75,34 @@ _TEXTUAL_EXIF_TAGS: set[str] = {
 _XP_UTF16_TAGS: set[str] = {"XPTitle", "XPComment", "XPAuthor", "XPKeywords", "XPSubject"}
 
 
+_XMP_BENIGN_SCHEMA_HOSTS: frozenset[str] = frozenset({
+    "w3.org",
+    "www.w3.org",
+    "purl.org",
+    "www.purl.org",
+})
+
+
 def _decode_metadata_bytes(raw: bytes, tag_name: str) -> str:
     if not raw:
         return ""
     if tag_name in _XP_UTF16_TAGS:
+        if raw.startswith((b"\xfe\xff", b"\xff\xfe")):
+            return raw.decode("utf-16", errors="ignore")
         return raw.decode("utf-16-le", errors="ignore")
     if raw.startswith(b"ASCII\x00\x00\x00"):
-        return raw[8:].decode("utf-8", errors="replace")
+        return raw[8:].decode("utf-8-sig", errors="replace")
     if raw.startswith(b"UNICODE\x00"):
         payload = raw[8:]
+        if payload.startswith((b"\xfe\xff", b"\xff\xfe")):
+            return payload.decode("utf-16", errors="ignore")
         # Try UTF-16BE then UTF-16LE based on null-byte alignment
         encoding = "utf-16-be" if (len(payload) >= 2 and payload[0] == 0 and payload[1] != 0) else "utf-16-le"
         return payload.decode(encoding, errors="ignore")
     if raw.startswith(b"JIS\x00\x00\x00\x00\x00"):
         return raw[8:].decode("shift_jis", errors="ignore")
     try:
-        return raw.decode("utf-8")
+        return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         return raw.decode("latin-1", errors="ignore")
 
@@ -237,8 +250,10 @@ def _extract_safe_xmp_strings(xmp_xml: str, max_chars: int = DEFAULT_MAX_METADAT
                 if clean and len(clean) >= 3:
                     extracted.append(clean)
             for attr_name, attr_val in elem.attrib.items():
-                if attr_val.startswith(("http://", "https://")) and ("w3.org" in attr_val or "purl.org" in attr_val):
-                    continue
+                if attr_val.startswith(("http://", "https://")):
+                    host = (urllib.parse.urlparse(attr_val).hostname or "").lower()
+                    if host in _XMP_BENIGN_SCHEMA_HOSTS:
+                        continue
                 local_attr = attr_name.split("}")[-1]
                 if local_attr in {"about", "parseType", "lang", "xmptk"}:
                     continue
@@ -284,7 +299,7 @@ def _extract_jpeg_xmp_packet(path: Path, max_file_bytes: int, max_chunk_bytes: i
                     buf.extend(extra)
                     end_idx = buf.find(end_tag, search_from)
                 if end_idx == -1:
-                    return None
+                    return bytes(buf[:max_chunk_bytes]).decode("utf-8", errors="ignore")
                 return bytes(buf[: min(end_idx + len(end_tag), max_chunk_bytes)]).decode("utf-8", errors="ignore")
     except OSError:
         return None
@@ -309,7 +324,17 @@ def _emit_xmp_packet(
         add_entry("XMP:Packet", fallback_text[:max_chunk_bytes])
 
 
-def _harvest_piexif(path: Path, add_entry: Callable[[str, str], None]) -> None:
+def _bound_raw_metadata(raw_val: Any, max_chunk_bytes: int) -> Any:
+    if isinstance(raw_val, (bytes, str, tuple, list)):
+        return raw_val[:max_chunk_bytes]
+    return raw_val
+
+
+def _harvest_piexif(
+    path: Path,
+    add_entry: Callable[[str, str], None],
+    max_chunk_bytes: int = DEFAULT_MAX_METADATA_CHUNK_BYTES,
+) -> None:
     if piexif is None:
         return
     try:
@@ -325,7 +350,7 @@ def _harvest_piexif(path: Path, add_entry: Callable[[str, str], None]) -> None:
             tag_name = tag_table.get(tag_id, {}).get("name", f"Tag_{tag_id}")
             if tag_name not in _TEXTUAL_EXIF_TAGS and not isinstance(raw_val, (bytes, str)):
                 continue
-            text_val = sanitize_metadata_text(raw_val, tag_name=tag_name)
+            text_val = sanitize_metadata_text(_bound_raw_metadata(raw_val, max_chunk_bytes), tag_name=tag_name)
             if text_val and not text_val.isdigit():
                 add_entry(f"EXIF:{tag_name}", text_val)
 
@@ -335,12 +360,13 @@ def _harvest_pillow_exif_ifd(
     fallback_prefix: str,
     seen_contents: set[str],
     add_entry: Callable[[str, str], None],
+    max_chunk_bytes: int = DEFAULT_MAX_METADATA_CHUNK_BYTES,
 ) -> None:
     for tag_id, raw_val in ifd_map.items():
         if not isinstance(raw_val, (bytes, str, tuple)):
             continue
         tag_name = ExifTags.TAGS.get(tag_id, f"{fallback_prefix}_{tag_id}")
-        text_val = sanitize_metadata_text(raw_val, tag_name=str(tag_name))
+        text_val = sanitize_metadata_text(_bound_raw_metadata(raw_val, max_chunk_bytes), tag_name=str(tag_name))
         if text_val and not text_val.isdigit() and text_val not in seen_contents:
             add_entry(f"EXIF:{tag_name}", text_val)
 
@@ -358,9 +384,15 @@ def _harvest_pillow_metadata(
             with Image.open(path) as img:
                 exif = img.getexif()
                 if exif:
-                    _harvest_pillow_exif_ifd(exif, "Tag", seen_contents, add_entry)
+                    _harvest_pillow_exif_ifd(exif, "Tag", seen_contents, add_entry, max_chunk_bytes=max_chunk_bytes)
                     try:
-                        _harvest_pillow_exif_ifd(exif.get_ifd(0x8769), "SubTag", seen_contents, add_entry)
+                        _harvest_pillow_exif_ifd(
+                            exif.get_ifd(0x8769),
+                            "SubTag",
+                            seen_contents,
+                            add_entry,
+                            max_chunk_bytes=max_chunk_bytes,
+                        )
                     except Exception:  # noqa: BLE001
                         pass
 
@@ -408,7 +440,7 @@ def harvest_metadata(
             entries.append(MetadataEntry(source=source, content=content))
 
     if detected_format in {"JPEG", "TIFF", "WEBP"}:
-        _harvest_piexif(path, _add)
+        _harvest_piexif(path, _add, max_chunk_bytes=max_chunk_bytes)
 
     _harvest_pillow_metadata(path, detected_format, max_chunk_bytes, max_image_pixels, seen_contents, _add)
 

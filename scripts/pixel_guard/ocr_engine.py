@@ -52,26 +52,45 @@ class _WordToken:
     line_num: int
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _is_executable_file(candidate: Path) -> bool:
+    """Return True if candidate is an executable binary on the current OS."""
+    if _is_windows():
+        pathext = {
+            ext.strip().lower()
+            for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+            if ext.strip()
+        }
+        return candidate.suffix.lower() in pathext and os.access(candidate, os.R_OK)
+    return os.access(candidate, os.X_OK)
+
+
 def resolve_tesseract_binary(config: ScanConfig) -> str | None:
     """Locate the local tesseract executable via explicit config (fail-closed) or system PATH."""
     if config.tesseract_cmd:
-        candidate = Path(config.tesseract_cmd)
-        try:
-            if candidate.is_file():
-                if os.access(candidate, os.X_OK):
-                    return str(candidate)
+        raw_cmd = config.tesseract_cmd
+        has_path_sep = (os.sep in raw_cmd) or bool(os.altsep and os.altsep in raw_cmd)
+        candidate = Path(raw_cmd)
+        if has_path_sep or candidate.is_absolute():
+            try:
+                if candidate.is_file():
+                    if _is_executable_file(candidate):
+                        return str(candidate)
+                    raise OCREngineUnavailableError(
+                        f"Configured PIXEL_GUARD_TESSERACT_CMD={raw_cmd!r} is not executable."
+                    )
+            except OSError as exc:
                 raise OCREngineUnavailableError(
-                    f"Configured PIXEL_GUARD_TESSERACT_CMD={config.tesseract_cmd!r} is not executable."
-                )
-        except OSError as exc:
-            raise OCREngineUnavailableError(
-                f"Configured PIXEL_GUARD_TESSERACT_CMD={config.tesseract_cmd!r} is not accessible: {exc}"
-            ) from exc
-        found = shutil.which(config.tesseract_cmd)
+                    f"Configured PIXEL_GUARD_TESSERACT_CMD={raw_cmd!r} is not accessible: {exc}"
+                ) from exc
+        found = shutil.which(raw_cmd)
         if found:
             return found
         raise OCREngineUnavailableError(
-            f"Configured PIXEL_GUARD_TESSERACT_CMD={config.tesseract_cmd!r} was not found or is not executable."
+            f"Configured PIXEL_GUARD_TESSERACT_CMD={raw_cmd!r} was not found or is not executable."
         )
     return shutil.which("tesseract")
 
@@ -88,7 +107,7 @@ def _parse_tsv_row(cols: list[str], min_conf: float) -> _WordToken | None:
         word = cols[11].strip()
         if not word:
             return None
-        conf = conf_raw / 100.0
+        conf = min(1.0, max(0.0, conf_raw / 100.0))
         if conf < min_conf:
             # Non-dictionary encoded tokens (Base64/Hex/URL) receive low LSTM
             # language-model confidence in Tesseract 5.x even when characters are exact.
@@ -367,7 +386,7 @@ def _ocr_single_pass(
     return pass_regions
 
 
-def _get_easyocr_reader() -> Any:
+def _get_easyocr_reader(*, explicit: bool = False) -> Any:
     """Return a cached offline EasyOCR reader instance protected by a lock."""
     global _EASYOCR_READER_CACHE
     with _EASYOCR_READER_LOCK:
@@ -375,11 +394,20 @@ def _get_easyocr_reader() -> Any:
             try:
                 import easyocr  # type: ignore[import-not-found]
             except ImportError as exc:
+                if explicit:
+                    raise OCREngineUnavailableError(
+                        "Local OCR backend 'easyocr' was explicitly requested, but 'easyocr' is not installed."
+                    ) from exc
                 raise OCREngineUnavailableError(
                     "Local OCR engine unavailable: 'tesseract' binary was not found on PATH "
                     "(and PIXEL_GUARD_TESSERACT_CMD is unset), and optional fallback 'easyocr' is not installed."
                 ) from exc
-            _EASYOCR_READER_CACHE = easyocr.Reader(["en"], gpu=False, download_enabled=False, verbose=False)
+            try:
+                _EASYOCR_READER_CACHE = easyocr.Reader(["en"], gpu=False, download_enabled=False, verbose=False)
+            except Exception as exc:  # noqa: BLE001
+                raise OCREngineUnavailableError(
+                    f"Failed to initialize offline EasyOCR reader: {exc}"
+                ) from exc
         return _EASYOCR_READER_CACHE
 
 
@@ -388,9 +416,11 @@ def _run_easyocr_fallback(
     native_dims: tuple[int, int],
     min_conf: float,
     dims_map: dict[int, tuple[int, int]],
+    *,
+    explicit: bool = False,
 ) -> list[list[DetectedRegion]]:
     """Optional offline EasyOCR fallback when Tesseract binary is unavailable."""
-    reader = _get_easyocr_reader()
+    reader = _get_easyocr_reader(explicit=explicit)
     all_results: list[list[DetectedRegion]] = []
 
     for pass_item in passes:
@@ -398,7 +428,8 @@ def _run_easyocr_fallback(
         raw_hits = reader.readtext(pass_item.image, detail=1)
         regions: list[DetectedRegion] = []
         for pts, text, conf in raw_hits:
-            if float(conf) < min_conf or not _ALNUM_RE.search(str(text)):
+            clamped_conf = min(1.0, max(0.0, float(conf)))
+            if clamped_conf < min_conf or not _ALNUM_RE.search(str(text)):
                 continue
             xs = [int(p[0]) for p in pts]
             ys = [int(p[1]) for p in pts]
@@ -408,7 +439,7 @@ def _run_easyocr_fallback(
                 DetectedRegion(
                     text=str(text).strip(),
                     bbox=_map_bbox_to_native(px, py, pw, ph, pass_item, target_dims),
-                    confidence=float(conf),
+                    confidence=clamped_conf,
                     origin_pass=pass_item.pass_id,
                     display_method=pass_item.display_label,
                     frame_index=pass_item.frame_index,
@@ -426,7 +457,7 @@ def _execute_ocr_passes(
 ) -> list[list[DetectedRegion]]:
     """Dispatch pass OCR execution to configured local backend with fail-closed resolution."""
     if config.ocr_backend == "easyocr":
-        return _run_easyocr_fallback(passes, native_dims, config.ocr_min_confidence, dims_map)
+        return _run_easyocr_fallback(passes, native_dims, config.ocr_min_confidence, dims_map, explicit=True)
 
     tesseract_bin = resolve_tesseract_binary(config)
     if tesseract_bin is None:

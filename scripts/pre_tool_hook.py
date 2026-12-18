@@ -43,6 +43,11 @@ def evaluate_hook_payload(payload: Any) -> dict[str, Any]:
     tool_call = raw_tool_call if isinstance(raw_tool_call, dict) else {}
     tool_name = str(tool_call.get("name") or payload.get("tool_name") or "").strip().lower()
     raw_args = tool_call.get("args") or tool_call.get("arguments") or payload.get("tool_input")
+    if isinstance(raw_args, str):
+        try:
+            raw_args = json.loads(raw_args)
+        except json.JSONDecodeError:
+            raw_args = {}
     tool_args = raw_args if isinstance(raw_args, dict) else {}
 
     if tool_name not in _GATED_TOOLS or not tool_args:
@@ -56,7 +61,12 @@ def evaluate_hook_payload(payload: Any) -> dict[str, Any]:
     if suffix not in _IMAGE_EXTENSIONS:
         return {"decision": "allow"}
 
-    hook_mode = os.getenv("PIXEL_GUARD_HOOK_MODE", "gate_threats").strip().lower()
+    raw_hook_mode = os.getenv("PIXEL_GUARD_HOOK_MODE")
+    hook_mode = (
+        raw_hook_mode.strip().lower()
+        if (raw_hook_mode is not None and raw_hook_mode.strip())
+        else "gate_threats"
+    )
     if hook_mode not in _VALID_HOOK_MODES:
         return {
             "decision": "deny",
@@ -104,9 +114,22 @@ def evaluate_hook_payload(payload: Any) -> dict[str, Any]:
     return {"decision": "allow"}
 
 
+def _configure_windows_stdio() -> None:
+    if os.name != "nt":
+        return
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+
+
 def main() -> int:
     """Read PreToolUse JSON from stdin and write decision JSON to stdout."""
-    raw = sys.stdin.read().strip()
+    _configure_windows_stdio()
+    raw = sys.stdin.read().lstrip("\ufeff").strip()
     if not raw:
         sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
         return 0
@@ -114,7 +137,15 @@ def main() -> int:
     try:
         payload = json.loads(raw)
     except json.JSONDecodeError:
-        sys.stdout.write(json.dumps({"decision": "allow"}) + "\n")
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "decision": "deny",
+                    "reason": "Malformed PreToolUse hook JSON payload.",
+                }
+            )
+            + "\n"
+        )
         return 0
 
     result = evaluate_hook_payload(payload)

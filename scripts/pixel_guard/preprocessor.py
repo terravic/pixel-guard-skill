@@ -10,7 +10,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageSequence
+from PIL import Image, ImageSequence, UnidentifiedImageError
 
 from .config import ScanConfig, ValidationError
 from .models import PassImage
@@ -106,6 +106,11 @@ def extract_distinct_frames(image_path: str | Path, config: ScanConfig) -> list[
                         break
 
                     fw, fh = raw_frame.size
+                    if fw <= 0 or fh <= 0:
+                        raise ValidationError(
+                            f"Invalid frame {idx} dimensions ({fw}x{fh}) in {Path(image_path).name}.",
+                            error_code="CORRUPTED_IMAGE_STREAM",
+                        )
                     if fw * fh > config.max_image_pixels:
                         raise ValidationError(
                             f"Frame {idx} pixel count ({fw * fh}) exceeds configured safety limit ({config.max_image_pixels}).",
@@ -141,6 +146,19 @@ def extract_distinct_frames(image_path: str | Path, config: ScanConfig) -> list[
             f"Rejected potential decompression bomb during frame extraction: {exc}",
             error_code="IMAGE_DIMENSIONS_EXCEEDED",
         ) from exc
+    except ValidationError:
+        raise
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError, EOFError) as exc:
+        raise ValidationError(
+            f"Corrupted or truncated image stream in {Path(image_path).name}: {exc}",
+            error_code="CORRUPTED_IMAGE_STREAM",
+        ) from exc
+
+    if not frames:
+        raise ValidationError(
+            f"Image stream yielded no decodable frames in {Path(image_path).name}.",
+            error_code="CORRUPTED_IMAGE_STREAM",
+        )
 
     return frames
 

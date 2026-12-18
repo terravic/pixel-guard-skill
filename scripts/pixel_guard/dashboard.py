@@ -368,6 +368,8 @@ def _query_gnome_color_scheme() -> str:
             [gsettings_bin, "get", "org.gnome.desktop.interface", "color-scheme"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=1.0,
         )
@@ -564,6 +566,8 @@ def _discover_available_images() -> list[dict[str, Any]]:
         if not path.is_file() or path.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             continue
         resolved = path.resolve()
+        if not resolved.is_relative_to(root):
+            continue
         resolved_key = str(resolved)
         if resolved_key in seen:
             continue
@@ -596,7 +600,10 @@ def _browse_directory(raw_dir: str | None) -> dict[str, Any]:
     for entry in entries:
         if entry.name.startswith("."):
             continue
-        rel_entry = to_project_relative_path(entry.resolve())
+        resolved_entry = entry.resolve()
+        if not resolved_entry.is_relative_to(root):
+            continue
+        rel_entry = to_project_relative_path(resolved_entry)
         if entry.is_dir():
             dirs.append({"name": entry.name, "path": rel_entry})
         elif entry.is_file() and entry.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS:
@@ -736,6 +743,9 @@ def _is_peer_disconnected(conn: Any, timeout: float = 0.1) -> bool:
 class _StudioHTTPServer(http.server.ThreadingHTTPServer):
     """ThreadingHTTPServer carrying a direct reference to its owning DashboardSSEServer."""
 
+    # On Windows, SO_REUSEADDR permits binding an actively listening port; disable it there.
+    allow_reuse_address = os.name != "nt"
+
     def __init__(self, server_address: tuple[str, int], studio: DashboardSSEServer) -> None:
         self.studio = studio
         super().__init__(server_address, _StudioRequestHandler)
@@ -745,6 +755,7 @@ class _StudioRequestHandler(http.server.BaseHTTPRequestHandler):
     """HTTP + SSE request handler for the loopback Dashboard Studio server."""
 
     server: _StudioHTTPServer  # type: ignore[assignment]
+    timeout = 30.0
 
     @property
     def _studio(self) -> DashboardSSEServer:
@@ -985,8 +996,8 @@ class _StudioRequestHandler(http.server.BaseHTTPRequestHandler):
 
         with tempfile.TemporaryDirectory(prefix="pixel_guard_upload_") as tmp_dir:
             staged_path = Path(tmp_dir) / safe_name
-            staged_path.write_bytes(raw_body)
             try:
+                staged_path.write_bytes(raw_body)
                 report = self._studio._run_pipeline_on_path(staged_path)
                 clean_report = replace(
                     report,
@@ -999,6 +1010,13 @@ class _StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_error(
                     400,
                     getattr(exc, "error_code", "SCAN_ERROR"),
+                    _sanitize_error_message(str(exc)),
+                    allowed_origin=allowed_origin,
+                )
+            except OSError as exc:
+                self._send_error(
+                    500,
+                    "IO_ERROR",
                     _sanitize_error_message(str(exc)),
                     allowed_origin=allowed_origin,
                 )
@@ -1224,6 +1242,7 @@ class DashboardSSEServer:
             max_image_pixels=self._config.max_image_pixels,
         )
         self._lock = threading.Lock()
+        self._update_lock = threading.Lock()
         self._sse_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._serving = threading.Event()
@@ -1247,7 +1266,8 @@ class DashboardSSEServer:
         )
         self._httpd = _StudioHTTPServer((host, port), self)
         self.port = int(self._httpd.server_address[1])
-        self.api_url = f"http://{self.host}:{self.port}"
+        formatted_host = f"[{self.host}]" if ":" in self.host else self.host
+        self.api_url = f"http://{formatted_host}:{self.port}"
         _write_studio_token(self.port, self.studio_token)
 
         if self._idle_timeout is not None and self._idle_timeout > 0:
@@ -1277,29 +1297,30 @@ class DashboardSSEServer:
             source_image_path=source_image_path,
             max_image_pixels=self._config.max_image_pixels,
         )
-        with self._lock:
-            target_file = (
-                dashboard_target.resolve()
-                if dashboard_target is not None
-                else self._dashboard_file_path
+        with self._update_lock:
+            with self._lock:
+                target_file = (
+                    dashboard_target.resolve()
+                    if dashboard_target is not None
+                    else self._dashboard_file_path
+                )
+
+            html_str, csp_header = render_dashboard_html_with_csp(
+                enriched,
+                studio_api_url=self.api_url,
+                studio_token=self.studio_token,
+                max_image_pixels=self._config.max_image_pixels,
             )
+            _write_rendered_dashboard(target_file, html_str)
+            rendered_cache = (html_str.encode("utf-8"), csp_header)
 
-        html_str, csp_header = render_dashboard_html_with_csp(
-            enriched,
-            studio_api_url=self.api_url,
-            studio_token=self.studio_token,
-            max_image_pixels=self._config.max_image_pixels,
-        )
-        _write_rendered_dashboard(target_file, html_str)
-        rendered_cache = (html_str.encode("utf-8"), csp_header)
-
-        with self._lock:
-            self._report_dict = enriched
-            self._version += 1
-            self._cached_html = rendered_cache
-            self._cached_html_ver = self._version
-            if dashboard_target is not None:
-                self._dashboard_file_path = target_file
+            with self._lock:
+                self._report_dict = enriched
+                self._version += 1
+                self._cached_html = rendered_cache
+                self._cached_html_ver = self._version
+                if dashboard_target is not None:
+                    self._dashboard_file_path = target_file
 
         return enriched
 
@@ -1393,9 +1414,10 @@ def _probe_studio_health(api_url: str, timeout: float = 0.35) -> bool:
             if resp.status != 200:
                 return False
             data = json.loads(resp.read().decode("utf-8"))
-            if data.get("skill") != "pixel-guard":
+            if not isinstance(data, dict) or data.get("skill") != "pixel-guard":
                 return False
-            if "browse" in (data.get("capabilities") or ()):
+            caps = data.get("capabilities")
+            if isinstance(caps, list) and "browse" in caps:
                 return True
         with _LOOPBACK_OPENER.open(f"{base}/api/browse", timeout=timeout) as b_resp:
             return b_resp.status == 200
@@ -1406,7 +1428,8 @@ def _probe_studio_health(api_url: str, timeout: float = 0.35) -> bool:
 def _is_tcp_port_free(port: int) -> bool:
     """Return True if 127.0.0.1:<port> can be bound cleanly."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if os.name != "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind(("127.0.0.1", port))
             return True
@@ -1582,6 +1605,11 @@ def _spawn_studio_daemon(
             return api_url
         time.sleep(0.08)
 
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
     _clear_studio_token(free_port, daemon_token)
     if bootstrap_path is not None:
         bootstrap_path.unlink(missing_ok=True)

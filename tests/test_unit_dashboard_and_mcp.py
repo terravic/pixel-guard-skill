@@ -390,6 +390,9 @@ fi.listeners.change();
 if (!elements.get("load-image-btn").classList.contains("is-busy")) {
   throw new Error("Expected load-image-btn to be busy during upload");
 }
+if (!fi.disabled) {
+  throw new Error("Expected load-image-file-input to be disabled during upload");
+}
 const incoming = Object.assign({}, sampleReport, { image_filename: "next_scan.png", sha256: "a".repeat(64) });
 sseHandlers.scan_update({ data: JSON.stringify(incoming) });
 resolveFetch({ ok: true, json: () => Promise.resolve(incoming) });
@@ -397,8 +400,18 @@ setTimeout(() => {
   if (elements.get("load-image-btn").classList.contains("is-busy")) {
     throw new Error("load-image-btn remained deadlocked in is-busy after SSE update");
   }
+  if (fi.disabled) {
+    throw new Error("load-image-file-input remained disabled after SSE update");
+  }
   if (elements.get("load-image-btn-text").textContent !== "Load Image") {
     throw new Error("Unexpected button label: " + elements.get("load-image-btn-text").textContent);
+  }
+  // Same-image re-scan with updated status/elapsed_ms must refresh UI, and malformed SSE JSON must not throw
+  sseHandlers.scan_update({ data: "{invalid json" });
+  const rescan = Object.assign({}, incoming, { scan_status: "WARNING", elapsed_ms: incoming.elapsed_ms + 12.5 });
+  sseHandlers.scan_update({ data: JSON.stringify(rescan) });
+  if (elements.get("hdr-status").textContent !== "WARNING") {
+    throw new Error("Expected same-image SSE re-scan to update hdr-status to WARNING, got " + elements.get("hdr-status").textContent);
   }
 }, 20);
 """

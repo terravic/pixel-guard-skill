@@ -15,7 +15,7 @@ Multimodal AI agents that ingest untrusted images directly into vision-language 
 
 `pixel-guard` screens raster images before any pixels reach an LLM:
 
-- **Zero-LLM, Air-Gapped Execution:** Runs locally in Python using classical computer vision (`OpenCV`, `Pillow`, `scikit-image`, `NumPy`), local `Tesseract` OCR, mathematical color science, and compiled threat heuristics with zero external network requests.
+- **Zero-LLM, Air-Gapped Execution:** Runs locally in Python using classical computer vision (`OpenCV`, `Pillow`, `NumPy`), local `Tesseract` OCR, mathematical color science, and compiled threat heuristics with zero external network requests.
 - **Mathematical Visibility Verification:** Measures foreground stroke colors against a 3-pixel dilated local background collar using **WCAG 2.1 Relative Luminance Contrast** and **CIEDE2000 ($\Delta E^*_{00}$)** perceptual color difference.
 - **Two-Section Output Split:** Separates verified human-visible, threat-clean text (**Section 1**) from camouflaged, metadata-smuggled, or adversarial text (**Section 2**).
 - **Bounded Resource Footprint:** Completes `1920x1080` document scans within `< 2.5 seconds` and `< 512 MB` RAM on a 4-core CPU while keeping all files on local storage.

@@ -1011,8 +1011,12 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       function setScanningBusy(isBusy) {
         const wrap = document.getElementById("load-image-btn");
         const labelText = document.getElementById("load-image-btn-text");
+        const fileEl = document.getElementById("load-image-file-input");
         if (wrap) {
           wrap.classList.toggle("is-busy", isBusy);
+        }
+        if (fileEl) {
+          fileEl.disabled = isBusy;
         }
         if (labelText) {
           labelText.textContent = isBusy ? "Scanning..." : "Load Image";
@@ -1715,6 +1719,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
 
       document.addEventListener("keydown", function (ev) {
+        if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
         const activeTag = document.activeElement ? document.activeElement.tagName : "";
         if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
         if (getPreviewFrames(state.report).length <= 1) return;
@@ -1740,7 +1745,7 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById("copy-sec1-btn").addEventListener("click", function () {
         const text = document.getElementById("sec1-text-box").textContent;
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text);
+          Promise.resolve(navigator.clipboard.writeText(text)).catch(function () {});
         }
       });
 
@@ -1749,8 +1754,21 @@ DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           const sseUrl = API_BASE + "/events" + (STUDIO_TOKEN ? "?token=" + encodeURIComponent(STUDIO_TOKEN) : "");
           const es = new EventSource(sseUrl);
           es.addEventListener("scan_update", function (evt) {
-            const incoming = JSON.parse(evt.data);
-            if (!state.report || incoming.sha256 !== state.report.sha256 || incoming.image_filename !== state.report.image_filename) {
+            let incoming;
+            try {
+              incoming = JSON.parse(evt.data);
+            } catch (_) {
+              return;
+            }
+            if (
+              !state.report ||
+              incoming.sha256 !== state.report.sha256 ||
+              incoming.image_filename !== state.report.image_filename ||
+              incoming.scan_status !== state.report.scan_status ||
+              incoming.visible_count !== state.report.visible_count ||
+              incoming.quarantined_count !== state.report.quarantined_count ||
+              incoming.elapsed_ms !== state.report.elapsed_ms
+            ) {
               applyNewScanReport(incoming);
             }
           });

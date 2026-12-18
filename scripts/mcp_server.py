@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -204,8 +205,21 @@ def build_sdk_server() -> Any | None:
         return None
 
 
+def _configure_windows_stdio() -> None:
+    if os.name != "nt":
+        return
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+
+
 def main() -> None:
     """Start the pixel-guard MCP server over stdio."""
+    _configure_windows_stdio()
     sdk_server = build_sdk_server()
     if sdk_server is not None:
         sdk_server.run(transport="stdio")

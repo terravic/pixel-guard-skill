@@ -19,6 +19,7 @@ from .dashboard import (
     ensure_studio_daemon,
     is_auto_daemon_disabled,
     sync_dashboard_and_studio,
+    write_dashboard_file,
 )
 from .formatter import format_json_report, format_markdown_report
 from .pipeline import SKILL_NAME, SKILL_VERSION, scan_image
@@ -224,15 +225,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             bootstrap_report = _consume_initial_report_file(args.initial_report_file)
             initial_report = bootstrap_report if bootstrap_report is not None else scan_image(args.image_path, config=cfg)
             dash_target = Path(args.dashboard_target) if args.dashboard_target else default_dashboard_path()
-            server = DashboardSSEServer(
-                initial_report,
-                host="127.0.0.1",
-                port=args.studio_port,
-                dashboard_file_path=dash_target,
-                config=cfg,
-                idle_timeout_seconds=args.studio_idle_timeout,
-                source_image_path=args.image_path,
-            )
+            try:
+                server = DashboardSSEServer(
+                    initial_report,
+                    host="127.0.0.1",
+                    port=args.studio_port,
+                    dashboard_file_path=dash_target,
+                    config=cfg,
+                    idle_timeout_seconds=args.studio_idle_timeout,
+                    source_image_path=args.image_path,
+                )
+            except OSError as exc:
+                raise PixelGuardError(
+                    f"Failed to bind Dashboard Studio daemon on 127.0.0.1:{args.studio_port}: {exc}"
+                ) from exc
             _run_studio_server(server)
             return 0
 
@@ -245,33 +251,48 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_report_output(rendered, args.output)
 
         target_dash = _resolve_dashboard_path(args.dashboard)
-        enriched_report: dict | None = None
-        if not args.no_dashboard:
-            active_port = args.sse_port if args.sse_port is not None else args.studio_port
-            start_daemon = not (args.static_only or args.sse_port is not None or is_auto_daemon_disabled())
-            enriched_report = sync_dashboard_and_studio(
+        if args.sse_port is not None:
+            try:
+                server = DashboardSSEServer(
+                    report,
+                    host="127.0.0.1",
+                    port=args.sse_port,
+                    dashboard_file_path=target_dash,
+                    config=cfg,
+                    source_image_path=args.image_path,
+                )
+            except OSError as exc:
+                raise PixelGuardError(
+                    f"Failed to bind Dashboard Studio server on 127.0.0.1:{args.sse_port}: {exc}"
+                ) from exc
+            try:
+                if not args.no_dashboard:
+                    write_dashboard_file(
+                        server._report_dict,
+                        output_path=target_dash,
+                        studio_api_url=server.api_url,
+                        source_image_path=args.image_path,
+                        studio_token=server.studio_token,
+                        max_image_pixels=cfg.max_image_pixels,
+                    )
+                sys.stderr.write(
+                    f"Serving pixel-guard Studio at http://{server.host}:{server.port}/dashboard.html (Ctrl+C to stop)\n"
+                )
+                _run_studio_server(server)
+            except BaseException:
+                server.shutdown()
+                raise
+        elif not args.no_dashboard:
+            start_daemon = not (args.static_only or is_auto_daemon_disabled())
+            sync_dashboard_and_studio(
                 report,
                 dashboard_path=target_dash,
-                port=active_port,
+                port=args.studio_port,
                 source_image_path=args.image_path,
                 max_image_pixels=cfg.max_image_pixels,
                 start_daemon=start_daemon,
                 ensure_daemon_fn=ensure_studio_daemon,
             )
-
-        if args.sse_port is not None:
-            server = DashboardSSEServer(
-                enriched_report if enriched_report is not None else report,
-                host="127.0.0.1",
-                port=args.sse_port,
-                dashboard_file_path=target_dash,
-                config=cfg,
-                source_image_path=args.image_path,
-            )
-            sys.stderr.write(
-                f"Serving pixel-guard Studio at http://{server.host}:{server.port}/dashboard.html (Ctrl+C to stop)\n"
-            )
-            _run_studio_server(server)
 
         if args.fail_on_findings:
             if report.scan_status == "CRITICAL INJECTION DETECTED":
