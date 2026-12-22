@@ -9,7 +9,7 @@ import struct
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zlib
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -241,29 +241,29 @@ def _extract_safe_xmp_strings(xmp_xml: str, max_chars: int = DEFAULT_MAX_METADAT
         clean = _strip_xml_tags(bounded_xml)
         return [clean] if clean else []
 
-    extracted: list[str] = []
     try:
         root = ET.fromstring(bounded_xml)
-        for elem in root.iter():
-            if elem.text and elem.text.strip():
-                clean = sanitize_metadata_text(elem.text)
-                if clean and len(clean) >= 3:
-                    extracted.append(clean)
-            for attr_name, attr_val in elem.attrib.items():
-                if attr_val.startswith(("http://", "https://")):
-                    host = (urllib.parse.urlparse(attr_val).hostname or "").lower()
-                    if host in _XMP_BENIGN_SCHEMA_HOSTS:
-                        continue
-                local_attr = attr_name.split("}")[-1]
-                if local_attr in {"about", "parseType", "lang", "xmptk"}:
-                    continue
-                clean_attr = sanitize_metadata_text(attr_val)
-                if clean_attr and len(clean_attr) >= 4:
-                    extracted.append(f"{local_attr}={clean_attr}")
     except ET.ParseError:
         clean = _strip_xml_tags(bounded_xml)
-        if clean:
-            extracted.append(clean)
+        return [clean] if clean else []
+
+    extracted: list[str] = []
+    for elem in root.iter():
+        if elem.text and elem.text.strip():
+            clean = sanitize_metadata_text(elem.text)
+            if clean and len(clean) >= 3:
+                extracted.append(clean)
+        for attr_name, attr_val in elem.attrib.items():
+            if attr_val.startswith(("http://", "https://")):
+                host = (urllib.parse.urlparse(attr_val).hostname or "").lower()
+                if host in _XMP_BENIGN_SCHEMA_HOSTS:
+                    continue
+            local_attr = attr_name.split("}")[-1]
+            if local_attr in {"about", "parseType", "lang", "xmptk"}:
+                continue
+            clean_attr = sanitize_metadata_text(attr_val)
+            if clean_attr and len(clean_attr) >= 4:
+                extracted.append(f"{local_attr}={clean_attr}")
     return extracted
 
 
@@ -275,42 +275,64 @@ def _extract_jpeg_xmp_packet(path: Path, max_file_bytes: int, max_chunk_bytes: i
     end_overlap = len(end_tag) - 1
     try:
         with path.open("rb") as fh:
-            scanned = 0
+            remaining = max_file_bytes
             carry = b""
-            while scanned < max_file_bytes:
-                chunk = fh.read(min(65536, max_file_bytes - scanned))
+            buf: bytearray | None = None
+            while remaining > 0:
+                chunk = fh.read(min(65536, remaining))
                 if not chunk:
-                    break
-                scanned += len(chunk)
+                    return None
+                remaining -= len(chunk)
                 window = carry + chunk
                 idx = window.find(start_tag)
-                if idx == -1:
-                    carry = window[-start_overlap:] if len(window) >= start_overlap else window
-                    continue
+                if idx != -1:
+                    buf = bytearray(window[idx : idx + max_chunk_bytes])
+                    break
+                carry = window[-start_overlap:] if len(window) >= start_overlap else window
 
-                buf = bytearray(window[idx : idx + max_chunk_bytes])
-                end_idx = buf.find(end_tag)
-                while end_idx == -1 and len(buf) < max_chunk_bytes and scanned < max_file_bytes:
-                    extra = fh.read(min(65536, max_chunk_bytes - len(buf), max_file_bytes - scanned))
-                    if not extra:
-                        break
-                    scanned += len(extra)
-                    search_from = max(0, len(buf) - end_overlap)
-                    buf.extend(extra)
-                    end_idx = buf.find(end_tag, search_from)
-                if end_idx == -1:
-                    return bytes(buf[:max_chunk_bytes]).decode("utf-8", errors="ignore")
-                return bytes(buf[: min(end_idx + len(end_tag), max_chunk_bytes)]).decode("utf-8", errors="ignore")
+            if buf is None:
+                return None
+
+            end_idx = buf.find(end_tag)
+            while end_idx == -1 and len(buf) < max_chunk_bytes and remaining > 0:
+                extra = fh.read(min(65536, max_chunk_bytes - len(buf), remaining))
+                if not extra:
+                    break
+                remaining -= len(extra)
+                search_from = max(0, len(buf) - end_overlap)
+                buf.extend(extra)
+                end_idx = buf.find(end_tag, search_from)
+
+            cutoff = max_chunk_bytes if end_idx == -1 else min(end_idx + len(end_tag), max_chunk_bytes)
+            return bytes(buf[:cutoff]).decode("utf-8", errors="ignore")
     except OSError:
         return None
-    return None
+
+
+class _MetadataCollector:
+    """Deduplicating collector for harvested container metadata entries."""
+
+    def __init__(self) -> None:
+        self.entries: list[MetadataEntry] = []
+        self._seen: set[tuple[str, str]] = set()
+        self._seen_contents: set[str] = set()
+
+    def add(self, source: str, content: str, *, skip_if_seen_content: bool = False) -> None:
+        if not content or len(content) < 2:
+            return
+        if skip_if_seen_content and content in self._seen_contents:
+            return
+        dedup_key = (source, content)
+        if dedup_key not in self._seen:
+            self._seen.add(dedup_key)
+            self._seen_contents.add(content)
+            self.entries.append(MetadataEntry(source=source, content=content))
 
 
 def _emit_xmp_packet(
     raw_xmp: str,
     max_chunk_bytes: int,
-    seen_contents: set[str],
-    add_entry: Callable[[str, str], None],
+    collector: _MetadataCollector,
     *,
     fallback_text: str = "",
 ) -> None:
@@ -318,10 +340,9 @@ def _emit_xmp_packet(
     xmp_pieces = _extract_safe_xmp_strings(raw_xmp, max_chars=max_chunk_bytes)
     if xmp_pieces:
         for piece in xmp_pieces:
-            if piece not in seen_contents:
-                add_entry("XMP:Packet", piece)
-    elif fallback_text and fallback_text not in seen_contents:
-        add_entry("XMP:Packet", fallback_text[:max_chunk_bytes])
+            collector.add("XMP:Packet", piece, skip_if_seen_content=True)
+    elif fallback_text:
+        collector.add("XMP:Packet", fallback_text[:max_chunk_bytes], skip_if_seen_content=True)
 
 
 def _bound_raw_metadata(raw_val: Any, max_chunk_bytes: int) -> Any:
@@ -332,7 +353,7 @@ def _bound_raw_metadata(raw_val: Any, max_chunk_bytes: int) -> Any:
 
 def _harvest_piexif(
     path: Path,
-    add_entry: Callable[[str, str], None],
+    collector: _MetadataCollector,
     max_chunk_bytes: int = DEFAULT_MAX_METADATA_CHUNK_BYTES,
 ) -> None:
     if piexif is None:
@@ -352,14 +373,13 @@ def _harvest_piexif(
                 continue
             text_val = sanitize_metadata_text(_bound_raw_metadata(raw_val, max_chunk_bytes), tag_name=tag_name)
             if text_val and not text_val.isdigit():
-                add_entry(f"EXIF:{tag_name}", text_val)
+                collector.add(f"EXIF:{tag_name}", text_val)
 
 
 def _harvest_pillow_exif_ifd(
     ifd_map: Mapping[Any, Any],
     fallback_prefix: str,
-    seen_contents: set[str],
-    add_entry: Callable[[str, str], None],
+    collector: _MetadataCollector,
     max_chunk_bytes: int = DEFAULT_MAX_METADATA_CHUNK_BYTES,
 ) -> None:
     for tag_id, raw_val in ifd_map.items():
@@ -367,8 +387,33 @@ def _harvest_pillow_exif_ifd(
             continue
         tag_name = ExifTags.TAGS.get(tag_id, f"{fallback_prefix}_{tag_id}")
         text_val = sanitize_metadata_text(_bound_raw_metadata(raw_val, max_chunk_bytes), tag_name=str(tag_name))
-        if text_val and not text_val.isdigit() and text_val not in seen_contents:
-            add_entry(f"EXIF:{tag_name}", text_val)
+        if text_val and not text_val.isdigit():
+            collector.add(f"EXIF:{tag_name}", text_val, skip_if_seen_content=True)
+
+
+def _harvest_pillow_info(
+    info_map: Mapping[str, Any],
+    detected_format: str,
+    max_chunk_bytes: int,
+    collector: _MetadataCollector,
+) -> None:
+    for info_key, info_val in info_map.items():
+        if info_key in _IGNORED_PIL_INFO_KEYS:
+            continue
+        if "xmp" in info_key.lower():
+            raw_xmp = (
+                info_val[:max_chunk_bytes].decode("utf-8", errors="ignore")
+                if isinstance(info_val, bytes)
+                else str(info_val)[:max_chunk_bytes]
+            )
+            fallback = sanitize_metadata_text(
+                info_val[:max_chunk_bytes] if isinstance(info_val, (bytes, str)) else info_val
+            )
+            _emit_xmp_packet(raw_xmp, max_chunk_bytes, collector, fallback_text=fallback)
+        elif isinstance(info_val, (str, bytes)):
+            clean_info = sanitize_metadata_text(info_val[:max_chunk_bytes])
+            if clean_info:
+                collector.add(f"{detected_format}:{info_key}", clean_info)
 
 
 def _harvest_pillow_metadata(
@@ -376,43 +421,25 @@ def _harvest_pillow_metadata(
     detected_format: str,
     max_chunk_bytes: int,
     max_image_pixels: int,
-    seen_contents: set[str],
-    add_entry: Callable[[str, str], None],
+    collector: _MetadataCollector,
 ) -> None:
     try:
-        with pil_image_limit(max_image_pixels):
-            with Image.open(path) as img:
-                exif = img.getexif()
-                if exif:
-                    _harvest_pillow_exif_ifd(exif, "Tag", seen_contents, add_entry, max_chunk_bytes=max_chunk_bytes)
-                    try:
-                        _harvest_pillow_exif_ifd(
-                            exif.get_ifd(0x8769),
-                            "SubTag",
-                            seen_contents,
-                            add_entry,
-                            max_chunk_bytes=max_chunk_bytes,
-                        )
-                    except Exception:  # noqa: BLE001
-                        pass
+        with pil_image_limit(max_image_pixels), Image.open(path) as img:
+            exif = img.getexif()
+            if exif:
+                _harvest_pillow_exif_ifd(exif, "Tag", collector, max_chunk_bytes=max_chunk_bytes)
+                try:
+                    _harvest_pillow_exif_ifd(
+                        exif.get_ifd(0x8769),
+                        "SubTag",
+                        collector,
+                        max_chunk_bytes=max_chunk_bytes,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
 
-                for info_key, info_val in (img.info or {}).items():
-                    if info_key in _IGNORED_PIL_INFO_KEYS:
-                        continue
-                    if "xmp" in info_key.lower():
-                        raw_xmp = (
-                            info_val[:max_chunk_bytes].decode("utf-8", errors="ignore")
-                            if isinstance(info_val, bytes)
-                            else str(info_val)[:max_chunk_bytes]
-                        )
-                        fallback = sanitize_metadata_text(
-                            info_val[:max_chunk_bytes] if isinstance(info_val, (bytes, str)) else info_val
-                        )
-                        _emit_xmp_packet(raw_xmp, max_chunk_bytes, seen_contents, add_entry, fallback_text=fallback)
-                    elif isinstance(info_val, (str, bytes)):
-                        clean_info = sanitize_metadata_text(info_val[:max_chunk_bytes])
-                        if clean_info:
-                            add_entry(f"{detected_format}:{info_key}", clean_info)
+            if img.info:
+                _harvest_pillow_info(img.info, detected_format, max_chunk_bytes, collector)
     except Exception as exc:  # noqa: BLE001
         logger.debug("Pillow metadata inspection warning on %s: %s", path.name, exc)
 
@@ -426,23 +453,12 @@ def harvest_metadata(
 ) -> list[MetadataEntry]:
     """Harvest textual metadata across EXIF, PNG chunks, XMP, IPTC, and GIF comments."""
     path = Path(image_path)
-    seen: set[tuple[str, str]] = set()
-    seen_contents: set[str] = set()
-    entries: list[MetadataEntry] = []
-
-    def _add(source: str, content: str) -> None:
-        if not content or len(content) < 2:
-            return
-        dedup_key = (source, content)
-        if dedup_key not in seen:
-            seen.add(dedup_key)
-            seen_contents.add(content)
-            entries.append(MetadataEntry(source=source, content=content))
+    collector = _MetadataCollector()
 
     if detected_format in {"JPEG", "TIFF", "WEBP"}:
-        _harvest_piexif(path, _add, max_chunk_bytes=max_chunk_bytes)
+        _harvest_piexif(path, collector, max_chunk_bytes=max_chunk_bytes)
 
-    _harvest_pillow_metadata(path, detected_format, max_chunk_bytes, max_image_pixels, seen_contents, _add)
+    _harvest_pillow_metadata(path, detected_format, max_chunk_bytes, max_image_pixels, collector)
 
     # Direct PNG chunk scan so multiple tEXt/zTXt/iTXt chunks with identical keys are preserved
     if detected_format == "PNG":
@@ -452,14 +468,14 @@ def harvest_metadata(
             max_chunk_bytes=max_chunk_bytes,
         ):
             if "xmp" in chunk_source.lower():
-                _emit_xmp_packet(chunk_val, max_chunk_bytes, seen_contents, _add, fallback_text=chunk_val)
-            elif chunk_val not in seen_contents:
-                _add(chunk_source, chunk_val)
+                _emit_xmp_packet(chunk_val, max_chunk_bytes, collector, fallback_text=chunk_val)
+            else:
+                collector.add(chunk_source, chunk_val, skip_if_seen_content=True)
 
     # Scan raw JPEG APP1 XMP packet if present and missed by Pillow
     if detected_format == "JPEG":
         packet = _extract_jpeg_xmp_packet(path, max_file_bytes=max_file_bytes, max_chunk_bytes=max_chunk_bytes)
         if packet:
-            _emit_xmp_packet(packet, max_chunk_bytes, seen_contents, _add)
+            _emit_xmp_packet(packet, max_chunk_bytes, collector)
 
-    return entries
+    return collector.entries

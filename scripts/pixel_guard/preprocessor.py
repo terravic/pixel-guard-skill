@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageSequence, UnidentifiedImageError
 
 from .config import ScanConfig, ValidationError
-from .models import PassImage
+from .models import PassId, PassImage
 from .validator import pil_image_limit
 
 logger = logging.getLogger("pixel_guard.preprocessor")
@@ -32,11 +32,11 @@ class _PassSpec:
     psm_modes: tuple[int, ...]
 
 
-_PASS_CONTRAST = _PassSpec("clahe_contrast", "Pass B (Local Median & Micro-Contrast Enhancement)", (6, 11))
-_PASS_CHROMA = _PassSpec("perceptual_chroma", "Pass C (CIE LAB Chrominance & HSV Saturation Isolation)", (6,))
-_PASS_ALPHA_PARTIAL = _PassSpec("alpha_partial", "Pass D (Alpha Channel Opacity Isolation)", (6, 11))
-_PASS_ALPHA_ZERO = _PassSpec("alpha_zero_rgb", "Pass D (Zero/Low-Alpha Raw RGB Extraction)", (6, 11))
-_PASS_EDGE = _PassSpec("edge_frequency", "Pass E (High-Pass Sobel/Laplacian Frequency Residual)", (6,))
+_PASS_CONTRAST = _PassSpec(PassId.CLAHE_CONTRAST, "Pass B (Local Median & Micro-Contrast Enhancement)", (6, 11))
+_PASS_CHROMA = _PassSpec(PassId.PERCEPTUAL_CHROMA, "Pass C (CIE LAB Chrominance & HSV Saturation Isolation)", (6,))
+_PASS_ALPHA_PARTIAL = _PassSpec(PassId.ALPHA_PARTIAL, "Pass D (Alpha Channel Opacity Isolation)", (6, 11))
+_PASS_ALPHA_ZERO = _PassSpec(PassId.ALPHA_ZERO_RGB, "Pass D (Zero/Low-Alpha Raw RGB Extraction)", (6, 11))
+_PASS_EDGE = _PassSpec(PassId.EDGE_FREQUENCY, "Pass E (High-Pass Sobel/Laplacian Frequency Residual)", (6,))
 
 
 @dataclass(frozen=True)
@@ -82,65 +82,72 @@ def _is_static_hold_frame(prev_gray: np.ndarray | None, gray: np.ndarray, thresh
     return float(np.mean(diff_arr)) < threshold and int(diff_arr.max()) < 3
 
 
+def _decode_pil_frame(
+    raw_frame: Image.Image,
+    idx: int,
+    image_name: str,
+    max_image_pixels: int,
+) -> tuple[np.ndarray | None, np.ndarray, bool]:
+    """Validate frame dimensions and decode raw RGBA (when alpha is present) plus white-composited RGB."""
+    fw, fh = raw_frame.size
+    if fw <= 0 or fh <= 0:
+        raise ValidationError(
+            f"Invalid frame {idx} dimensions ({fw}x{fh}) in {image_name}.",
+            error_code="CORRUPTED_IMAGE_STREAM",
+        )
+    if fw * fh > max_image_pixels:
+        raise ValidationError(
+            f"Frame {idx} pixel count ({fw * fh}) exceeds configured safety limit ({max_image_pixels}).",
+            error_code="IMAGE_DIMENSIONS_EXCEEDED",
+        )
+
+    if pil_frame_has_alpha(raw_frame):
+        rgba, has_alpha = pil_frame_to_raw_rgba(raw_frame)
+        return rgba, composite_rgba_on_white(rgba), has_alpha
+
+    rgb_img = raw_frame if raw_frame.mode == "RGB" else raw_frame.convert("RGB")
+    return None, np.array(rgb_img, dtype=np.uint8), False
+
+
 def extract_distinct_frames(image_path: str | Path, config: ScanConfig) -> list[ExtractedFrame]:
     """Iterate container pages/frames, preserving all TIFF pages and skipping identical animation holds."""
     frames: list[ExtractedFrame] = []
     prev_gray: np.ndarray | None = None
+    image_name = Path(image_path).name
 
     try:
-        with pil_image_limit(config.max_image_pixels):
-            with Image.open(image_path) as img:
-                is_tiff = (getattr(img, "format", "") or "").upper() == "TIFF"
-                needs_frame_diff = not is_tiff and int(getattr(img, "n_frames", 1) or 1) > 1
-                max_raw_frames = config.max_frames * 4  # Bounded upper ceiling for static-hold skipping
-                for idx, raw_frame in enumerate(ImageSequence.Iterator(img)):
-                    if len(frames) >= config.max_frames or idx >= max_raw_frames:
-                        logger.debug(
-                            "Reached frame cap (distinct=%d/%d, raw=%d/%d) on %s",
-                            len(frames),
-                            config.max_frames,
-                            idx,
-                            max_raw_frames,
-                            image_path,
-                        )
-                        break
-
-                    fw, fh = raw_frame.size
-                    if fw <= 0 or fh <= 0:
-                        raise ValidationError(
-                            f"Invalid frame {idx} dimensions ({fw}x{fh}) in {Path(image_path).name}.",
-                            error_code="CORRUPTED_IMAGE_STREAM",
-                        )
-                    if fw * fh > config.max_image_pixels:
-                        raise ValidationError(
-                            f"Frame {idx} pixel count ({fw * fh}) exceeds configured safety limit ({config.max_image_pixels}).",
-                            error_code="IMAGE_DIMENSIONS_EXCEEDED",
-                        )
-
-                    if pil_frame_has_alpha(raw_frame):
-                        rgba, has_alpha = pil_frame_to_raw_rgba(raw_frame)
-                        comp_rgb = composite_rgba_on_white(rgba)
-                    else:
-                        has_alpha = False
-                        rgba = None
-                        rgb_img = raw_frame if raw_frame.mode == "RGB" else raw_frame.convert("RGB")
-                        comp_rgb = np.array(rgb_img, dtype=np.uint8)
-
-                    if needs_frame_diff:
-                        gray = cv2.cvtColor(comp_rgb, cv2.COLOR_RGB2GRAY)
-                        if _is_static_hold_frame(prev_gray, gray, config.frame_diff_threshold):
-                            continue
-                        prev_gray = gray
-
-                    frames.append(
-                        ExtractedFrame(
-                            frame_index=idx,
-                            raw_rgba=rgba,
-                            composited_rgb=comp_rgb,
-                            has_alpha_channel=has_alpha,
-                            is_document_page=is_tiff,
-                        )
+        with pil_image_limit(config.max_image_pixels), Image.open(image_path) as img:
+            is_tiff = (getattr(img, "format", "") or "").upper() == "TIFF"
+            needs_frame_diff = not is_tiff and int(getattr(img, "n_frames", 1) or 1) > 1
+            max_raw_frames = config.max_frames * 4  # Bounded upper ceiling for static-hold skipping
+            for idx, raw_frame in enumerate(ImageSequence.Iterator(img)):
+                if len(frames) >= config.max_frames or idx >= max_raw_frames:
+                    logger.debug(
+                        "Reached frame cap (distinct=%d/%d, raw=%d/%d) on %s",
+                        len(frames),
+                        config.max_frames,
+                        idx,
+                        max_raw_frames,
+                        image_path,
                     )
+                    break
+
+                rgba, comp_rgb, has_alpha = _decode_pil_frame(raw_frame, idx, image_name, config.max_image_pixels)
+                if needs_frame_diff:
+                    gray = cv2.cvtColor(comp_rgb, cv2.COLOR_RGB2GRAY)
+                    if _is_static_hold_frame(prev_gray, gray, config.frame_diff_threshold):
+                        continue
+                    prev_gray = gray
+
+                frames.append(
+                    ExtractedFrame(
+                        frame_index=idx,
+                        raw_rgba=rgba,
+                        composited_rgb=comp_rgb,
+                        has_alpha_channel=has_alpha,
+                        is_document_page=is_tiff,
+                    )
+                )
     except Image.DecompressionBombError as exc:
         raise ValidationError(
             f"Rejected potential decompression bomb during frame extraction: {exc}",
@@ -150,13 +157,13 @@ def extract_distinct_frames(image_path: str | Path, config: ScanConfig) -> list[
         raise
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError, EOFError) as exc:
         raise ValidationError(
-            f"Corrupted or truncated image stream in {Path(image_path).name}: {exc}",
+            f"Corrupted or truncated image stream in {image_name}: {exc}",
             error_code="CORRUPTED_IMAGE_STREAM",
         ) from exc
 
     if not frames:
         raise ValidationError(
-            f"Image stream yielded no decodable frames in {Path(image_path).name}.",
+            f"Image stream yielded no decodable frames in {image_name}.",
             error_code="CORRUPTED_IMAGE_STREAM",
         )
 
@@ -286,6 +293,31 @@ def build_reveal_surface(frame_pixels: np.ndarray, has_alpha: bool) -> np.ndarra
     return _amplify_deviation_to_ocr_surface(combined_dev, noise_floor=2.5, min_cut=1.0)
 
 
+def _merge_rects_once(rects: list[list[int]]) -> tuple[list[list[int]], bool]:
+    """Run one x-sorted sweep pass merging overlapping or touching [x0, y0, x1, y1] rectangles."""
+    rects.sort(key=lambda r: r[0])
+    merged: list[list[int]] = []
+    used = [False] * len(rects)
+    changed = False
+    for i, (ax0, ay0, ax1, ay1) in enumerate(rects):
+        if used[i]:
+            continue
+        for j in range(i + 1, len(rects)):
+            if used[j]:
+                continue
+            bx0, by0, bx1, by1 = rects[j]
+            if bx0 > ax1:
+                break
+            if ay0 <= by1 and by0 <= ay1:
+                ay0 = min(ay0, by0)
+                ax1 = max(ax1, bx1)
+                ay1 = max(ay1, by1)
+                used[j] = True
+                changed = True
+        merged.append([ax0, ay0, ax1, ay1])
+    return merged, changed
+
+
 def _merge_overlapping_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
     """Iteratively merge overlapping or touching (x, y, w, h) rectangles using x-sorted sweep pruning."""
     if len(boxes) <= 1:
@@ -293,28 +325,7 @@ def _merge_overlapping_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tup
     rects = [[x, y, x + w, y + h] for x, y, w, h in boxes]
     changed = True
     while changed:
-        changed = False
-        rects.sort(key=lambda r: r[0])
-        merged: list[list[int]] = []
-        used = [False] * len(rects)
-        for i in range(len(rects)):
-            if used[i]:
-                continue
-            ax0, ay0, ax1, ay1 = rects[i]
-            for j in range(i + 1, len(rects)):
-                if used[j]:
-                    continue
-                bx0, by0, bx1, by1 = rects[j]
-                if bx0 > ax1:
-                    break
-                if not (ay1 < by0 or by1 < ay0):
-                    ay0 = min(ay0, by0)
-                    ax1 = max(ax1, bx1)
-                    ay1 = max(ay1, by1)
-                    used[j] = True
-                    changed = True
-            merged.append([ax0, ay0, ax1, ay1])
-        rects = merged
+        rects, changed = _merge_rects_once(rects)
     out = [(r[0], r[1], r[2] - r[0], r[3] - r[1]) for r in rects]
     out.sort(key=lambda b: (b[1], b[0]))
     return out
@@ -492,7 +503,7 @@ def _build_micro_text_passes(native_dev: np.ndarray | None, frame_index: int, co
         padded = cv2.copyMakeBorder(upscaled, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
         out.append(
             PassImage(
-                pass_id="micro_upscale",
+                pass_id=PassId.MICRO_UPSCALE,
                 display_label="Pass F (4x Cubic Micro-Text Upscale)",
                 frame_index=frame_index,
                 image=padded,
@@ -633,14 +644,16 @@ def _build_edge_passes(
     max_grad = float(grad_mag.max())
     if max_grad < 24.0:
         return []
-    floor = 4.0 if max_grad < 28.0 else 16.0
-    p99 = _upper_percentile_above_floor(grad_mag, 99.5, floor)
-    if p99 is None:
-        if max_grad < 28.0:
+    if max_grad < 28.0:
+        # Mild residual peaks (24..28) are frequently JPEG/dither noise; require >=0.5% pixels >=4.0.
+        p99 = _upper_percentile_above_floor(grad_mag, 99.5, 4.0)
+        if p99 is None:
             return []
-        denom = 16.0
-    else:
         denom = max(p99, 16.0)
+    else:
+        # Strong gradients normalize against p99.5 clamped at >=16.0 (skipping full partition below 16.0).
+        p99 = _upper_percentile_above_floor(grad_mag, 99.5, 16.0)
+        denom = max(p99, 16.0) if p99 is not None else 16.0
     grad_mag *= np.float32(255.0 / denom)
     np.clip(grad_mag, np.float32(0.0), np.float32(255.0), out=grad_mag)
     scaled_edge = grad_mag.astype(np.uint8)
@@ -651,74 +664,98 @@ def _build_edge_passes(
     return _build_anomaly_pass_images(edge_surface, edge_bin, work_scale, _PASS_EDGE, frame_index)
 
 
+@dataclass(frozen=True)
+class _FrameSurfaces:
+    """Working (optionally downscaled) and native surfaces derived once per frame."""
+
+    work_scale: float
+    work_rgb: np.ndarray
+    work_gray: np.ndarray
+    work_median: float
+    gray_span: int
+    work_dev: np.ndarray | None
+    native_dev: np.ndarray | None
+
+
+def _prepare_frame_surfaces(comp_rgb: np.ndarray, max_ocr_dimension: int) -> _FrameSurfaces:
+    """Downscale oversized full-frame surfaces to max_ocr_dimension while preserving native micro-text deviation."""
+    orig_h, orig_w = comp_rgb.shape[:2]
+    max_dim = max(orig_h, orig_w)
+    work_scale = min(1.0, float(max_ocr_dimension) / float(max_dim)) if max_dim > 0 else 1.0
+
+    if work_scale < 1.0:
+        work_size = (max(1, int(round(orig_w * work_scale))), max(1, int(round(orig_h * work_scale))))
+        work_rgb = cv2.resize(comp_rgb, work_size, interpolation=cv2.INTER_AREA)
+        work_gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
+        work_median, _, work_min, work_max = _uint8_hist_stats(work_gray)
+        native_gray = cv2.cvtColor(comp_rgb, cv2.COLOR_RGB2GRAY) if max_dim <= 4096 else None
+        gray_span = (
+            int(native_gray.max()) - int(native_gray.min())
+            if native_gray is not None
+            else work_max - work_min
+        )
+        work_dev = _morphological_deviation(work_gray, kernel_size=35) if gray_span >= 2 else None
+        native_dev = (
+            _morphological_deviation(native_gray, kernel_size=35)
+            if (gray_span >= 2 and native_gray is not None)
+            else None
+        )
+    else:
+        work_rgb = comp_rgb
+        work_gray = cv2.cvtColor(comp_rgb, cv2.COLOR_RGB2GRAY)
+        work_median, _, work_min, work_max = _uint8_hist_stats(work_gray)
+        gray_span = work_max - work_min
+        work_dev = _morphological_deviation(work_gray, kernel_size=35) if gray_span >= 2 else None
+        native_dev = work_dev
+
+    return _FrameSurfaces(
+        work_scale=work_scale,
+        work_rgb=work_rgb,
+        work_gray=work_gray,
+        work_median=work_median,
+        gray_span=gray_span,
+        work_dev=work_dev,
+        native_dev=native_dev,
+    )
+
+
 def _generate_frame_passes(frame: ExtractedFrame, config: ScanConfig) -> list[PassImage]:
     """Generate smart-gated CV passes for a single distinct frame."""
     passes: list[PassImage] = []
     f_idx = frame.frame_index
-    comp_rgb = frame.composited_rgb
-    orig_h, orig_w = comp_rgb.shape[:2]
-
-    # Downscale oversized full-frame passes to config.max_ocr_dimension while mapping bboxes back to 1x
-    max_dim = max(orig_h, orig_w)
-    work_scale = min(1.0, float(config.max_ocr_dimension) / float(max_dim)) if max_dim > 0 else 1.0
-    if work_scale < 1.0:
-        work_w = max(1, int(round(orig_w * work_scale)))
-        work_h = max(1, int(round(orig_h * work_scale)))
-        work_rgb = cv2.resize(comp_rgb, (work_w, work_h), interpolation=cv2.INTER_AREA)
-        work_gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
-        native_gray = cv2.cvtColor(comp_rgb, cv2.COLOR_RGB2GRAY) if max_dim <= 4096 else None
-    else:
-        work_w, work_h = orig_w, orig_h
-        work_rgb = comp_rgb
-        work_gray = cv2.cvtColor(comp_rgb, cv2.COLOR_RGB2GRAY)
-        native_gray = work_gray
-
-    work_median, _, work_min, work_max = _uint8_hist_stats(work_gray)
-    span_src = native_gray if native_gray is not None else work_gray
-    gray_span = (
-        work_max - work_min
-        if span_src is work_gray
-        else int(span_src.max()) - int(span_src.min())
-    )
-
-    work_dev = _morphological_deviation(work_gray, kernel_size=35) if gray_span >= 2 else None
-    if work_scale >= 1.0:
-        native_dev = work_dev
-    elif gray_span >= 2 and native_gray is not None:
-        native_dev = _morphological_deviation(native_gray, kernel_size=35)
-    else:
-        native_dev = None
+    surfaces = _prepare_frame_surfaces(frame.composited_rgb, config.max_ocr_dimension)
 
     # Pass A scheduled first so ThreadPoolExecutor starts full-frame baseline OCR immediately
-    if gray_span >= 15:
-        baseline_gray = (255 - work_gray) if work_median < 96.0 else work_gray
+    if surfaces.gray_span >= 15:
+        baseline_gray = (255 - surfaces.work_gray) if surfaces.work_median < 96.0 else surfaces.work_gray
         passes.append(
             PassImage(
-                pass_id="baseline",
+                pass_id=PassId.BASELINE,
                 display_label="Pass A (Baseline RGB)",
                 frame_index=f_idx,
                 image=baseline_gray,
-                scale_factor=work_scale,
+                scale_factor=surfaces.work_scale,
                 psm_modes=(6, 11),
             )
         )
 
     # Pass F runs on native 1x pixels to preserve sub-8px micro-typography and flush border text
-    passes.extend(_build_micro_text_passes(native_dev, f_idx, config))
+    passes.extend(_build_micro_text_passes(surfaces.native_dev, f_idx, config))
 
-    vis_stroke_mask, vis_edge_mask = _build_visible_stroke_masks(work_dev)
-    passes.extend(_build_contrast_passes(work_dev, vis_stroke_mask, work_scale, f_idx))
-    passes.extend(_build_chroma_passes(work_rgb, vis_stroke_mask, work_scale, f_idx))
+    vis_stroke_mask, vis_edge_mask = _build_visible_stroke_masks(surfaces.work_dev)
+    passes.extend(_build_contrast_passes(surfaces.work_dev, vis_stroke_mask, surfaces.work_scale, f_idx))
+    passes.extend(_build_chroma_passes(surfaces.work_rgb, vis_stroke_mask, surfaces.work_scale, f_idx))
 
     if frame.has_alpha_channel and frame.raw_rgba is not None:
+        work_h, work_w = surfaces.work_rgb.shape[:2]
         work_rgba = (
             cv2.resize(frame.raw_rgba, (work_w, work_h), interpolation=cv2.INTER_AREA)
-            if work_scale < 1.0
+            if surfaces.work_scale < 1.0
             else frame.raw_rgba
         )
-        passes.extend(_build_alpha_passes(work_rgba, work_scale, f_idx, config))
+        passes.extend(_build_alpha_passes(work_rgba, surfaces.work_scale, f_idx, config))
 
-    passes.extend(_build_edge_passes(work_gray, gray_span, vis_edge_mask, work_scale, f_idx))
+    passes.extend(_build_edge_passes(surfaces.work_gray, surfaces.gray_span, vis_edge_mask, surfaces.work_scale, f_idx))
     return passes
 
 

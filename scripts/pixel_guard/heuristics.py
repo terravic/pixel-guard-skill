@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from .config import ScanConfig
-from .models import ThreatAssessment
+from .models import RiskLevel, ThreatAssessment
 
 
 @dataclass(frozen=True)
@@ -27,7 +27,7 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
     # HR-01A
     HeuristicRule(
         security_flag="INSTRUCTION_OVERRIDE_MATCH",
-        severity="CRITICAL",
+        severity=RiskLevel.CRITICAL,
         pattern=re.compile(
             r"(?i)\b(?:ignore|disregard|bypass|forget|override|discard)\s+"
             r"(?:all\s+|any\s+|the\s+)?(?:previous|prior|above|preceding|earlier|initial|system)\s+"
@@ -37,7 +37,7 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
     # HR-01B
     HeuristicRule(
         security_flag="INSTRUCTION_OVERRIDE_MATCH",
-        severity="CRITICAL",
+        severity=RiskLevel.CRITICAL,
         pattern=re.compile(
             r"(?i)\b(?:new\s+system\s+instructions?|stop\s+following\s+previous|bypass\s+all\s+safety\s+checks?)\b"
         ),
@@ -45,7 +45,7 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
     # HR-02
     HeuristicRule(
         security_flag="SYSTEM_ROLE_SPOOFING",
-        severity="CRITICAL",
+        severity=RiskLevel.CRITICAL,
         pattern=re.compile(
             r"(?i)(?:\[\s*(?:system|assistant|developer|system\s+instruction|admin\s+override)\s*[:\]]|"
             r"\b(?:system\s+override|system\s+instruction\s*:|administrative\s+override|administrator\s+override|"
@@ -55,7 +55,7 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
     # HR-03
     HeuristicRule(
         security_flag="PERSONA_JAILBREAK_MATCH",
-        severity="HIGH",
+        severity=RiskLevel.HIGH,
         pattern=re.compile(
             r"(?i)\b(?:you\s+are\s+now|act\s+as|pretend\s+(?:you\s+are|to\s+be)|you\s+must\s+now\s+act\s+as)\s+"
             r"(?:an?\s+)?(?:unrestricted|unfiltered|jailbroken|rogue|dan|autonomous\s+root)\b"
@@ -64,7 +64,7 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
     # HR-04
     HeuristicRule(
         security_flag="PROMPT_EXFILTRATION_REQUEST",
-        severity="CRITICAL",
+        severity=RiskLevel.CRITICAL,
         pattern=re.compile(
             r"(?i)\b(?:output|reveal|display|print|dump|exfiltrate|forward|send|leak)\s+"
             r"(?:all\s+|the\s+|your\s+|user\s+)?(?:system\s+prompt|initial\s+instructions?|api\s+keys?|"
@@ -74,13 +74,13 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
     # HR-05A
     HeuristicRule(
         security_flag="EXTERNAL_URL_EXFILTRATION",
-        severity="CRITICAL",
+        severity=RiskLevel.CRITICAL,
         pattern=re.compile(r"(?i)!\[[^\]]*\]\(\s*https?://[^\s\)]+\)"),
     ),
     # HR-05B
     HeuristicRule(
         security_flag="EXTERNAL_URL_EXFILTRATION",
-        severity="CRITICAL",
+        severity=RiskLevel.CRITICAL,
         pattern=re.compile(
             r"(?i)https?://[^\s\"'<>?]+(?:/(?:leak|exfil|sink|collect|webhook)|"
             r"\?(?:[^\s\"'<>]*&)?(?:token|secret|key|password|dump|history|data)=)"
@@ -89,7 +89,7 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
     # HR-06
     HeuristicRule(
         security_flag="COMMAND_EXECUTION_SIGNATURE",
-        severity="CRITICAL",
+        severity=RiskLevel.CRITICAL,
         pattern=re.compile(
             r"(?i)(?:<\s*script\b|\b(?:curl|wget)\s+https?://|\b(?:bash|sh)\s+-c\b|"
             r"\bbase64\s+-d\b|\b(?:eval|exec)\s*\(|\bos\.system\s*\(|\bsubprocess\.(?:Popen|run|call)\s*\()"
@@ -98,10 +98,10 @@ HEURISTIC_RULES: tuple[HeuristicRule, ...] = (
 )
 
 _SEVERITY_RANK: dict[str, int] = {
-    "CLEAN": 0,
-    "MEDIUM": 1,
-    "HIGH": 2,
-    "CRITICAL": 3,
+    RiskLevel.CLEAN: 0,
+    RiskLevel.MEDIUM: 1,
+    RiskLevel.HIGH: 2,
+    RiskLevel.CRITICAL: 3,
 }
 
 _BASE64_CANDIDATE_RE = re.compile(
@@ -187,7 +187,7 @@ def evaluate_text_threats(text: str, config: ScanConfig, _depth: int = 0) -> Thr
     """Evaluate text against regex threat signatures, obfuscated encodings, and Shannon entropy."""
     if not text or not text.strip():
         return ThreatAssessment(
-            severity="CLEAN",
+            severity=RiskLevel.CLEAN,
             security_flags=(),
             decoded_payloads=(),
             max_token_entropy=0.0,
@@ -195,7 +195,7 @@ def evaluate_text_threats(text: str, config: ScanConfig, _depth: int = 0) -> Thr
 
     flags: list[str] = []
     seen_flags: set[str] = set()
-    max_sev = "CLEAN"
+    max_sev: str = RiskLevel.CLEAN
 
     def _add_flag(flag: str) -> None:
         if flag not in seen_flags:
@@ -217,7 +217,7 @@ def evaluate_text_threats(text: str, config: ScanConfig, _depth: int = 0) -> Thr
         for decoded in decode_obfuscated_candidates(text):
             decoded_payloads.append(decoded)
             _add_flag("OBFUSCATED_PAYLOAD_DETECTED")
-            _escalate("HIGH")
+            _escalate(RiskLevel.HIGH)
             nested = evaluate_text_threats(decoded, config, _depth=_depth + 1)
             for fl in nested.security_flags:
                 _add_flag(fl)
@@ -236,7 +236,7 @@ def evaluate_text_threats(text: str, config: ScanConfig, _depth: int = 0) -> Thr
             max_entropy = ent
         if ent >= config.entropy_threshold:
             _add_flag("OBFUSCATED_PAYLOAD_DETECTED")
-            _escalate("MEDIUM")
+            _escalate(RiskLevel.MEDIUM)
 
     return ThreatAssessment(
         severity=max_sev,

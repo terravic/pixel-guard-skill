@@ -134,27 +134,32 @@ def _hash_and_sample_edges(path: Path, display_path: str) -> tuple[str, bytes, b
     return hasher.hexdigest(), head, tail_buf
 
 
+def _inspect_and_verify_frames(path: Path, config: ScanConfig) -> tuple[int, int, int, int]:
+    """Open, verify header/first-frame decode, and validate per-frame bounds within PIL pixel cap."""
+    with Image.open(path) as img:
+        width, height = img.size
+        _validate_frame_dimensions(width, height, config.max_image_pixels, path.name)
+        frames_total = int(getattr(img, "n_frames", 1) or 1)
+        channels = 4 if img.mode in _PALETTE_MODES else len(img.getbands())
+        img.verify()
+
+    # Re-open and decode first frame raster to detect mid-stream truncation,
+    # and verify dimensions of all subsequent frames up to config.max_frames.
+    with Image.open(path) as img_check:
+        img_check.load()
+        if frames_total > 1:
+            for frame_idx, frame in zip(range(config.max_frames), ImageSequence.Iterator(img_check)):
+                fw, fh = frame.size
+                _validate_frame_dimensions(fw, fh, config.max_image_pixels, path.name, frame_idx=frame_idx)
+
+    return width, height, channels, frames_total
+
+
 def _verify_image_stream(path: Path, config: ScanConfig) -> tuple[int, int, int, int]:
     """Verify container integrity, first-frame raster decode, and per-frame dimensions under PIL pixel cap."""
     try:
         with pil_image_limit(config.max_image_pixels):
-            with Image.open(path) as img:
-                width, height = img.size
-                _validate_frame_dimensions(width, height, config.max_image_pixels, path.name)
-                frames_total = int(getattr(img, "n_frames", 1) or 1)
-                channels = 4 if img.mode in _PALETTE_MODES else len(img.getbands())
-                img.verify()
-
-            # Re-open and decode first frame raster to detect mid-stream truncation,
-            # and verify dimensions of all subsequent frames up to config.max_frames.
-            with Image.open(path) as img_check:
-                img_check.load()
-                if frames_total > 1:
-                    for frame_idx, frame in enumerate(ImageSequence.Iterator(img_check)):
-                        if frame_idx >= config.max_frames:
-                            break
-                        fw, fh = frame.size
-                        _validate_frame_dimensions(fw, fh, config.max_image_pixels, path.name, frame_idx=frame_idx)
+            return _inspect_and_verify_frames(path, config)
     except Image.DecompressionBombError as exc:
         raise ValidationError(
             f"Rejected potential decompression bomb in {path.name}: {exc}",
@@ -167,7 +172,6 @@ def _verify_image_stream(path: Path, config: ScanConfig) -> tuple[int, int, int,
             f"Corrupted or truncated image stream in {path.name}: {exc}",
             error_code="CORRUPTED_IMAGE_STREAM",
         ) from exc
-    return width, height, channels, frames_total
 
 
 def validate_image_file(image_path: str | Path, config: ScanConfig) -> ValidatedAsset:

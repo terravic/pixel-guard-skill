@@ -9,7 +9,7 @@ import math
 import os
 import sys
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from .config import OCREngineUnavailableError, PixelGuardError, ScanConfig, ValidationError
 from .dashboard import (
@@ -19,9 +19,9 @@ from .dashboard import (
     ensure_studio_daemon,
     is_auto_daemon_disabled,
     sync_dashboard_and_studio,
-    write_dashboard_file,
 )
 from .formatter import format_json_report, format_markdown_report
+from .models import ScanReport, ScanStatus
 from .pipeline import SKILL_NAME, SKILL_VERSION, scan_image
 
 
@@ -206,6 +206,87 @@ def _consume_initial_report_file(raw_path: str | None) -> dict | None:
             pass
 
 
+def _bind_studio_server(
+    initial_report: ScanReport | dict[str, Any],
+    *,
+    port: int,
+    dashboard_target: Path,
+    config: ScanConfig,
+    source_image_path: str | Path,
+    role: str,
+    idle_timeout_seconds: float | None = None,
+) -> DashboardSSEServer:
+    """Bind a loopback DashboardSSEServer, converting socket OSErrors into PixelGuardError."""
+    try:
+        return DashboardSSEServer(
+            initial_report,
+            host="127.0.0.1",
+            port=port,
+            dashboard_file_path=dashboard_target,
+            config=config,
+            idle_timeout_seconds=idle_timeout_seconds,
+            source_image_path=source_image_path,
+        )
+    except OSError as exc:
+        raise PixelGuardError(
+            f"Failed to bind Dashboard Studio {role} on 127.0.0.1:{port}: {exc}"
+        ) from exc
+
+
+def _run_daemon_mode(args: argparse.Namespace, cfg: ScanConfig) -> int:
+    bootstrap_report = _consume_initial_report_file(args.initial_report_file)
+    initial_report = bootstrap_report if bootstrap_report is not None else scan_image(args.image_path, config=cfg)
+    dash_target = Path(args.dashboard_target) if args.dashboard_target else default_dashboard_path()
+    server = _bind_studio_server(
+        initial_report,
+        port=args.studio_port,
+        dashboard_target=dash_target,
+        config=cfg,
+        source_image_path=args.image_path,
+        role="daemon",
+        idle_timeout_seconds=args.studio_idle_timeout,
+    )
+    _run_studio_server(server)
+    return 0
+
+
+def _run_foreground_studio(
+    args: argparse.Namespace,
+    cfg: ScanConfig,
+    report: ScanReport,
+    target_dash: Path,
+) -> None:
+    assert args.sse_port is not None
+    server = _bind_studio_server(
+        report,
+        port=args.sse_port,
+        dashboard_target=target_dash,
+        config=cfg,
+        source_image_path=args.image_path,
+        role="server",
+    )
+    try:
+        if not args.no_dashboard:
+            server.write_current_dashboard(target_dash, source_image_path=args.image_path)
+        sys.stderr.write(
+            f"Serving pixel-guard Studio at http://{server.host}:{server.port}/dashboard.html (Ctrl+C to stop)\n"
+        )
+        _run_studio_server(server)
+    except BaseException:
+        server.shutdown()
+        raise
+
+
+def _exit_code_for_status(scan_status: str, fail_on_findings: bool) -> int:
+    if not fail_on_findings:
+        return 0
+    if scan_status == ScanStatus.CRITICAL_INJECTION:
+        return 3
+    if scan_status == ScanStatus.WARNING:
+        return 1
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Execute the pixel-guard CLI and return a deterministic POSIX exit code."""
     parser = build_arg_parser()
@@ -220,27 +301,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         cfg = _load_cli_config(args)
-
         if args.studio_daemon:
-            bootstrap_report = _consume_initial_report_file(args.initial_report_file)
-            initial_report = bootstrap_report if bootstrap_report is not None else scan_image(args.image_path, config=cfg)
-            dash_target = Path(args.dashboard_target) if args.dashboard_target else default_dashboard_path()
-            try:
-                server = DashboardSSEServer(
-                    initial_report,
-                    host="127.0.0.1",
-                    port=args.studio_port,
-                    dashboard_file_path=dash_target,
-                    config=cfg,
-                    idle_timeout_seconds=args.studio_idle_timeout,
-                    source_image_path=args.image_path,
-                )
-            except OSError as exc:
-                raise PixelGuardError(
-                    f"Failed to bind Dashboard Studio daemon on 127.0.0.1:{args.studio_port}: {exc}"
-                ) from exc
-            _run_studio_server(server)
-            return 0
+            return _run_daemon_mode(args, cfg)
 
         report = scan_image(args.image_path, config=cfg)
         rendered = (
@@ -252,36 +314,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         target_dash = _resolve_dashboard_path(args.dashboard)
         if args.sse_port is not None:
-            try:
-                server = DashboardSSEServer(
-                    report,
-                    host="127.0.0.1",
-                    port=args.sse_port,
-                    dashboard_file_path=target_dash,
-                    config=cfg,
-                    source_image_path=args.image_path,
-                )
-            except OSError as exc:
-                raise PixelGuardError(
-                    f"Failed to bind Dashboard Studio server on 127.0.0.1:{args.sse_port}: {exc}"
-                ) from exc
-            try:
-                if not args.no_dashboard:
-                    write_dashboard_file(
-                        server._report_dict,
-                        output_path=target_dash,
-                        studio_api_url=server.api_url,
-                        source_image_path=args.image_path,
-                        studio_token=server.studio_token,
-                        max_image_pixels=cfg.max_image_pixels,
-                    )
-                sys.stderr.write(
-                    f"Serving pixel-guard Studio at http://{server.host}:{server.port}/dashboard.html (Ctrl+C to stop)\n"
-                )
-                _run_studio_server(server)
-            except BaseException:
-                server.shutdown()
-                raise
+            _run_foreground_studio(args, cfg, report, target_dash)
         elif not args.no_dashboard:
             start_daemon = not (args.static_only or is_auto_daemon_disabled())
             sync_dashboard_and_studio(
@@ -294,12 +327,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ensure_daemon_fn=ensure_studio_daemon,
             )
 
-        if args.fail_on_findings:
-            if report.scan_status == "CRITICAL INJECTION DETECTED":
-                return 3
-            if report.scan_status == "WARNING":
-                return 1
-        return 0
+        return _exit_code_for_status(report.scan_status, args.fail_on_findings)
 
     except (ValidationError, OCREngineUnavailableError, PixelGuardError) as exc:
         err_code = getattr(exc, "error_code", "EXECUTION_ERROR")

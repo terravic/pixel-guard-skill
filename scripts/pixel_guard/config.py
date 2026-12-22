@@ -201,8 +201,7 @@ class ScanConfig:
             raw_val = _env_int(env_name, default) if expected_type is int else _env_float(env_name, default)
             validated[key] = _validate_numeric_field(key, raw_val, error_code="INVALID_CONFIGURATION")
 
-        raw_backend = os.getenv("PIXEL_GUARD_OCR_BACKEND")
-        ocr_backend = raw_backend.strip().lower() if (raw_backend is not None and raw_backend.strip()) else "auto"
+        ocr_backend = (os.getenv("PIXEL_GUARD_OCR_BACKEND") or "").strip().lower() or "auto"
         if ocr_backend not in _VALID_OCR_BACKENDS:
             raise ValidationError(
                 f"Invalid PIXEL_GUARD_OCR_BACKEND={ocr_backend!r}; expected one of {sorted(_VALID_OCR_BACKENDS)}",

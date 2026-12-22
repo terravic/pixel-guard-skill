@@ -751,6 +751,16 @@ class _StudioHTTPServer(http.server.ThreadingHTTPServer):
         super().__init__(server_address, _StudioRequestHandler)
 
 
+class _HTTPRequestError(Exception):
+    """Internal HTTP error translated once at the authorized Studio request boundary."""
+
+    def __init__(self, status: int, error_code: str | None, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.error_code = error_code
+        self.message = message
+
+
 class _StudioRequestHandler(http.server.BaseHTTPRequestHandler):
     """HTTP + SSE request handler for the loopback Dashboard Studio server."""
 
@@ -873,12 +883,56 @@ class _StudioRequestHandler(http.server.BaseHTTPRequestHandler):
     ) -> None:
         self._send_error(403, code, message, allowed_origin=None, include_cors=False)
 
-    def _decode_json_body(self, raw_body: bytes, *, allowed_origin: str | None) -> tuple[bool, Any]:
+    def _authorize_and_parse(
+        self,
+        *,
+        require_token_on_null: bool | Callable[[str], bool],
+    ) -> tuple[str, dict[str, list[str]], str | None] | None:
+        """Record activity, parse URL/query, and enforce Host/Origin/token policy (sending 403 on denial)."""
+        self._studio._touch()
+        parsed_url = urllib.parse.urlparse(self.path)
+        clean_path = parsed_url.path
+        query_params = urllib.parse.parse_qs(parsed_url.query)
+        require_token = (
+            require_token_on_null(clean_path)
+            if callable(require_token_on_null)
+            else require_token_on_null
+        )
+        ok, allowed_origin = self._authorize_request(
+            query_params=query_params,
+            require_token_on_null=require_token,
+        )
+        if not ok:
+            self._send_forbidden()
+            return None
+        return clean_path, query_params, allowed_origin
+
+    def _decode_json_body(self, raw_body: bytes) -> Any:
         try:
-            return True, json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            self._send_error(400, "INVALID_JSON", "Malformed JSON body.", allowed_origin=allowed_origin)
-            return False, None
+            return json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _HTTPRequestError(400, "INVALID_JSON", "Malformed JSON body.") from exc
+
+    def _read_bounded_body(self) -> bytes:
+        try:
+            content_len = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise _HTTPRequestError(400, "INVALID_LENGTH", "Invalid Content-Length") from exc
+
+        max_upload_bytes = self._studio._config.max_file_bytes
+        if content_len <= 0:
+            raise _HTTPRequestError(
+                400,
+                "PAYLOAD_SIZE_ERROR",
+                f"Request payload must be between 1 byte and {max_upload_bytes} bytes.",
+            )
+        if content_len > max_upload_bytes:
+            raise _HTTPRequestError(
+                413,
+                "PAYLOAD_SIZE_ERROR",
+                f"Request payload exceeds configured limit ({max_upload_bytes} bytes).",
+            )
+        return self.rfile.read(content_len)
 
     def _serve_dashboard_html(self) -> None:
         body, csp_header = self._studio._get_rendered_dashboard()
@@ -895,13 +949,7 @@ class _StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             payload = _browse_directory(dir_arg)
         except ValidationError as exc:
-            self._send_error(
-                403,
-                exc.error_code,
-                _sanitize_error_message(str(exc)),
-                allowed_origin=allowed_origin,
-            )
-            return
+            raise _HTTPRequestError(403, exc.error_code, _sanitize_error_message(str(exc))) from exc
         self._send_json(200, payload, allowed_origin=allowed_origin)
 
     def _stream_sse_events(self) -> None:
@@ -928,13 +976,11 @@ class _StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         studio = self._studio
         with studio._sse_lock:
             if studio._active_sse_clients >= _MAX_SSE_CLIENTS:
-                self._send_error(
+                raise _HTTPRequestError(
                     503,
                     "SSE_CAPACITY_EXCEEDED",
                     "Maximum concurrent SSE clients reached.",
-                    allowed_origin=allowed_origin,
                 )
-                return
             studio._active_sse_clients += 1
 
         self.close_connection = True
@@ -953,42 +999,31 @@ class _StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                 studio._active_sse_clients = max(0, studio._active_sse_clients - 1)
 
     def _handle_scan_path(self, raw_body: bytes, allowed_origin: str | None) -> None:
-        ok_json, req_json = self._decode_json_body(raw_body, allowed_origin=allowed_origin)
-        if not ok_json:
-            return
+        req_json = self._decode_json_body(raw_body)
         try:
             _SCAN_PATH_VALIDATOR.validate(req_json)
         except jsonschema.ValidationError as exc:
-            self._send_error(400, "INVALID_PAYLOAD", exc.message, allowed_origin=allowed_origin)
-            return
+            raise _HTTPRequestError(400, "INVALID_PAYLOAD", exc.message) from exc
 
         raw_img_path = req_json["image_path"].strip()
         if not raw_img_path:
-            self._send_error(400, "MISSING_PATH", "image_path is required.", allowed_origin=allowed_origin)
-            return
+            raise _HTTPRequestError(400, "MISSING_PATH", "image_path is required.")
 
         try:
             candidate_path = _resolve_contained_path(raw_img_path)
         except ValidationError as exc:
-            self._send_error(
-                403,
-                exc.error_code,
-                _sanitize_error_message(str(exc)),
-                allowed_origin=allowed_origin,
-            )
-            return
+            raise _HTTPRequestError(403, exc.error_code, _sanitize_error_message(str(exc))) from exc
 
         try:
             report = self._studio._run_pipeline_on_path(candidate_path)
             updated_dict = self._studio.update_report(report, source_image_path=candidate_path)
-            self._send_json(200, updated_dict, allowed_origin=allowed_origin)
         except (ValidationError, OCREngineUnavailableError, PixelGuardError) as exc:
-            self._send_error(
+            raise _HTTPRequestError(
                 400,
                 getattr(exc, "error_code", "SCAN_ERROR"),
                 _sanitize_error_message(str(exc)),
-                allowed_origin=allowed_origin,
-            )
+            ) from exc
+        self._send_json(200, updated_dict, allowed_origin=allowed_origin)
 
     def _handle_scan_upload(self, raw_body: bytes, allowed_origin: str | None) -> None:
         raw_header_name = urllib.parse.unquote(self.headers.get("X-Filename", "uploaded_image.png"))
@@ -1005,83 +1040,57 @@ class _StudioRequestHandler(http.server.BaseHTTPRequestHandler):
                     image_path=safe_name,
                 )
                 updated_dict = self._studio.update_report(clean_report, source_image_path=staged_path)
-                self._send_json(200, updated_dict, allowed_origin=allowed_origin)
             except (ValidationError, OCREngineUnavailableError, PixelGuardError) as exc:
-                self._send_error(
+                raise _HTTPRequestError(
                     400,
                     getattr(exc, "error_code", "SCAN_ERROR"),
                     _sanitize_error_message(str(exc)),
-                    allowed_origin=allowed_origin,
-                )
+                ) from exc
             except OSError as exc:
-                self._send_error(
-                    500,
-                    "IO_ERROR",
-                    _sanitize_error_message(str(exc)),
-                    allowed_origin=allowed_origin,
-                )
+                raise _HTTPRequestError(500, "IO_ERROR", _sanitize_error_message(str(exc))) from exc
+        self._send_json(200, updated_dict, allowed_origin=allowed_origin)
 
-    def _resolve_publish_dashboard_target(
-        self,
-        dash_target_str: str | None,
-        allowed_origin: str | None,
-    ) -> tuple[bool, Path | None]:
+    def _resolve_publish_dashboard_target(self, dash_target_str: str | None) -> Path | None:
         if not dash_target_str:
-            return True, None
+            return None
         root = get_project_root().resolve()
         try:
             resolved_dash = _resolve_path_under_root(dash_target_str, root)
         except ValidationError as exc:
-            self._send_error(
+            raise _HTTPRequestError(
                 403,
                 exc.error_code,
                 "dashboard_path contains illegal null byte.",
-                allowed_origin=allowed_origin,
-            )
-            return False, None
-        except (OSError, ValueError):
-            self._send_error(400, "INVALID_PATH", "Invalid dashboard_path.", allowed_origin=allowed_origin)
-            return False, None
+            ) from exc
+        except (OSError, ValueError) as exc:
+            raise _HTTPRequestError(400, "INVALID_PATH", "Invalid dashboard_path.") from exc
 
         is_current_target = resolved_dash == self._studio._dashboard_file_path
         is_workspace_html = resolved_dash.is_relative_to(root) and resolved_dash.suffix.lower() == ".html"
         if not (is_current_target or is_workspace_html):
-            self._send_error(
+            raise _HTTPRequestError(
                 403,
                 "PATH_OUTSIDE_WORKSPACE",
                 "dashboard_path must be an .html file within the repository workspace.",
-                allowed_origin=allowed_origin,
             )
-            return False, None
         if resolved_dash.is_dir():
-            self._send_error(
+            raise _HTTPRequestError(
                 400,
                 "INVALID_DASHBOARD_TARGET",
                 "dashboard_path must refer to a file, not a directory.",
-                allowed_origin=allowed_origin,
             )
-            return False, None
-        return True, resolved_dash
+        return resolved_dash
 
     def _handle_publish_report(self, raw_body: bytes, allowed_origin: str | None) -> None:
-        ok_json, payload = self._decode_json_body(raw_body, allowed_origin=allowed_origin)
-        if not ok_json:
-            return
+        payload = self._decode_json_body(raw_body)
         if not isinstance(payload, dict):
-            self._send_error(
-                400,
-                "INVALID_PAYLOAD",
-                "JSON root must be an object.",
-                allowed_origin=allowed_origin,
-            )
-            return
+            raise _HTTPRequestError(400, "INVALID_PAYLOAD", "JSON root must be an object.")
 
         if "report" in payload:
             try:
                 _PUBLISH_WRAPPER_VALIDATOR.validate(payload)
             except jsonschema.ValidationError as exc:
-                self._send_error(400, "INVALID_PAYLOAD", exc.message, allowed_origin=allowed_origin)
-                return
+                raise _HTTPRequestError(400, "INVALID_PAYLOAD", exc.message) from exc
             raw_report = payload["report"]
             dash_target_str = payload.get("dashboard_path")
         else:
@@ -1091,28 +1100,14 @@ class _StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             validated_report = _validate_report_payload(raw_report)
         except ValidationError as exc:
-            self._send_error(
-                400,
-                exc.error_code,
-                _sanitize_error_message(str(exc)),
-                allowed_origin=allowed_origin,
-            )
-            return
+            raise _HTTPRequestError(400, exc.error_code, _sanitize_error_message(str(exc))) from exc
 
-        ok_target, dash_target = self._resolve_publish_dashboard_target(dash_target_str, allowed_origin)
-        if not ok_target:
-            return
+        dash_target = self._resolve_publish_dashboard_target(dash_target_str)
 
         try:
             updated_dict = self._studio.update_report(validated_report, dashboard_target=dash_target)
         except PixelGuardError as exc:
-            self._send_error(
-                500,
-                "DASHBOARD_WRITE_ERROR",
-                _sanitize_error_message(str(exc)),
-                allowed_origin=allowed_origin,
-            )
-            return
+            raise _HTTPRequestError(500, "DASHBOARD_WRITE_ERROR", _sanitize_error_message(str(exc))) from exc
         self._send_json(
             200,
             {"status": "published", "image_filename": updated_dict.get("image_filename")},
@@ -1120,102 +1115,67 @@ class _StudioRequestHandler(http.server.BaseHTTPRequestHandler):
         )
 
     def do_OPTIONS(self) -> None:  # noqa: N802
-        self._studio._touch()
-        ok, allowed_origin = self._authorize_request(require_token_on_null=False)
-        if not ok:
-            self._send_forbidden()
+        auth = self._authorize_and_parse(require_token_on_null=False)
+        if auth is None:
             return
+        _, _, allowed_origin = auth
         self.send_response(204)
         self._send_security_headers(allowed_origin, include_cors=True)
         self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
-        self._studio._touch()
-        parsed_url = urllib.parse.urlparse(self.path)
-        clean_path = parsed_url.path
-        query_params = urllib.parse.parse_qs(parsed_url.query)
-
-        ok, allowed_origin = self._authorize_request(
-            query_params=query_params,
-            require_token_on_null=clean_path != "/api/health",
-        )
-        if not ok:
-            self._send_forbidden()
+        auth = self._authorize_and_parse(require_token_on_null=lambda p: p != "/api/health")
+        if auth is None:
             return
-
-        if clean_path in {"/", "/dashboard.html", "/index.html"}:
-            self._serve_dashboard_html()
-        elif clean_path == "/api/health":
-            self._send_json(
-                200,
-                {
-                    "status": "ok",
-                    "skill": "pixel-guard",
-                    "port": self._studio.port,
-                    "capabilities": ["browse"],
-                },
-                allowed_origin=allowed_origin,
-            )
-        elif clean_path == "/api/fixtures":
-            self._send_json(
-                200,
-                {"fixtures": _discover_available_images()},
-                allowed_origin=allowed_origin,
-            )
-        elif clean_path == "/api/browse":
-            self._serve_browse(query_params, allowed_origin)
-        elif clean_path == "/events":
-            self._serve_sse_stream(allowed_origin)
-        else:
-            self._send_error(404, None, f"Unknown route: {clean_path}", allowed_origin=allowed_origin)
-
-    def do_POST(self) -> None:  # noqa: N802
-        self._studio._touch()
-        parsed_url = urllib.parse.urlparse(self.path)
-        clean_path = parsed_url.path
-        query_params = urllib.parse.parse_qs(parsed_url.query)
-
-        ok, allowed_origin = self._authorize_request(
-            query_params=query_params,
-            require_token_on_null=True,
-        )
-        if not ok:
-            self._send_forbidden()
-            return
+        clean_path, query_params, allowed_origin = auth
 
         try:
-            content_len = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            self._send_error(400, "INVALID_LENGTH", "Invalid Content-Length", allowed_origin=allowed_origin)
-            return
+            if clean_path in {"/", "/dashboard.html", "/index.html"}:
+                self._serve_dashboard_html()
+            elif clean_path == "/api/health":
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "skill": "pixel-guard",
+                        "port": self._studio.port,
+                        "capabilities": ["browse"],
+                    },
+                    allowed_origin=allowed_origin,
+                )
+            elif clean_path == "/api/fixtures":
+                self._send_json(
+                    200,
+                    {"fixtures": _discover_available_images()},
+                    allowed_origin=allowed_origin,
+                )
+            elif clean_path == "/api/browse":
+                self._serve_browse(query_params, allowed_origin)
+            elif clean_path == "/events":
+                self._serve_sse_stream(allowed_origin)
+            else:
+                raise _HTTPRequestError(404, None, f"Unknown route: {clean_path}")
+        except _HTTPRequestError as exc:
+            self._send_error(exc.status, exc.error_code, exc.message, allowed_origin=allowed_origin)
 
-        max_upload_bytes = self._studio._config.max_file_bytes
-        if content_len <= 0:
-            self._send_error(
-                400,
-                "PAYLOAD_SIZE_ERROR",
-                f"Request payload must be between 1 byte and {max_upload_bytes} bytes.",
-                allowed_origin=allowed_origin,
-            )
+    def do_POST(self) -> None:  # noqa: N802
+        auth = self._authorize_and_parse(require_token_on_null=True)
+        if auth is None:
             return
-        if content_len > max_upload_bytes:
-            self._send_error(
-                413,
-                "PAYLOAD_SIZE_ERROR",
-                f"Request payload exceeds configured limit ({max_upload_bytes} bytes).",
-                allowed_origin=allowed_origin,
-            )
-            return
+        clean_path, _, allowed_origin = auth
 
-        raw_body = self.rfile.read(content_len)
-        if clean_path == "/api/scan-path":
-            self._handle_scan_path(raw_body, allowed_origin)
-        elif clean_path == "/api/scan-upload":
-            self._handle_scan_upload(raw_body, allowed_origin)
-        elif clean_path == "/api/publish-report":
-            self._handle_publish_report(raw_body, allowed_origin)
-        else:
-            self._send_error(404, None, f"Unknown POST route: {clean_path}", allowed_origin=allowed_origin)
+        try:
+            raw_body = self._read_bounded_body()
+            if clean_path == "/api/scan-path":
+                self._handle_scan_path(raw_body, allowed_origin)
+            elif clean_path == "/api/scan-upload":
+                self._handle_scan_upload(raw_body, allowed_origin)
+            elif clean_path == "/api/publish-report":
+                self._handle_publish_report(raw_body, allowed_origin)
+            else:
+                raise _HTTPRequestError(404, None, f"Unknown POST route: {clean_path}")
+        except _HTTPRequestError as exc:
+            self._send_error(exc.status, exc.error_code, exc.message, allowed_origin=allowed_origin)
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         logger.debug("Dashboard HTTP: " + format, *args)
@@ -1323,6 +1283,26 @@ class DashboardSSEServer:
                     self._dashboard_file_path = target_file
 
         return enriched
+
+    def write_current_dashboard(
+        self,
+        output_path: Path | None = None,
+        *,
+        source_image_path: str | Path | None = None,
+    ) -> Path:
+        """Write the active report to disk bound to this server's URL and session token."""
+        with self._update_lock:
+            with self._lock:
+                report_dict = self._report_dict
+                target = output_path if output_path is not None else self._dashboard_file_path
+            return write_dashboard_file(
+                report_dict,
+                output_path=target,
+                studio_api_url=self.api_url,
+                source_image_path=source_image_path,
+                studio_token=self.studio_token,
+                max_image_pixels=self._config.max_image_pixels,
+            )
 
     def _get_version(self) -> int:
         with self._lock:
@@ -1532,6 +1512,25 @@ def _write_bootstrap_report(enriched_report: dict[str, Any], port: int) -> Path 
         return None
 
 
+def _build_daemon_popen_kwargs(child_env: dict[str, str]) -> dict[str, Any]:
+    """Assemble cross-platform detached process flags for the background Studio daemon."""
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(get_project_root()),
+        "env": child_env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    return popen_kwargs
+
+
 def _spawn_studio_daemon(
     enriched_report: dict[str, Any],
     resolved_dash: Path,
@@ -1555,6 +1554,14 @@ def _spawn_studio_daemon(
     _write_studio_token(free_port, daemon_token)
     bootstrap_path = _write_bootstrap_report(enriched_report, free_port)
 
+    def _cleanup_spawn_artifacts() -> None:
+        _clear_studio_token(free_port, daemon_token)
+        if bootstrap_path is not None:
+            try:
+                bootstrap_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     child_env = os.environ.copy()
     child_env["PIXEL_GUARD_STUDIO_TOKEN"] = daemon_token
     cmd = [
@@ -1572,28 +1579,11 @@ def _spawn_studio_daemon(
         cmd.extend(["--initial-report-file", str(bootstrap_path)])
     cmd.extend(["--", daemon_image_arg])
 
-    popen_kwargs: dict[str, Any] = {
-        "cwd": str(get_project_root()),
-        "env": child_env,
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-    }
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
-    else:
-        popen_kwargs["start_new_session"] = True
-
     try:
-        proc = subprocess.Popen(cmd, **popen_kwargs)
+        proc = subprocess.Popen(cmd, **_build_daemon_popen_kwargs(child_env))
     except OSError as exc:
         logger.debug("Could not spawn background Studio daemon: %s", exc)
-        _clear_studio_token(free_port, daemon_token)
-        if bootstrap_path is not None:
-            bootstrap_path.unlink(missing_ok=True)
+        _cleanup_spawn_artifacts()
         return None
 
     deadline = time.monotonic() + 8.0
@@ -1610,9 +1600,7 @@ def _spawn_studio_daemon(
             proc.terminate()
         except OSError:
             pass
-    _clear_studio_token(free_port, daemon_token)
-    if bootstrap_path is not None:
-        bootstrap_path.unlink(missing_ok=True)
+    _cleanup_spawn_artifacts()
     return None
 
 

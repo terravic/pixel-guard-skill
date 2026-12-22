@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from .config import ScanConfig
-from .models import DetectedRegion, VisibilityProfile
+from .models import AnomalyFlag, DetectedRegion, PassId, VisibilityProfile
 from .preprocessor import ExtractedFrame
 
 
@@ -208,36 +208,36 @@ def _collect_anomaly_flags(
     flags: list[str] = []
 
     if contrast_ratio < config.wcag_contrast_threshold:
-        flags.append("LOW_CONTRAST_CAMOUFLAGE")
+        flags.append(AnomalyFlag.LOW_CONTRAST_CAMOUFLAGE)
     if delta_e < config.ciede2000_delta_e_threshold:
-        flags.append("SUB_JND_COLOR_DELTA")
+        flags.append(AnomalyFlag.SUB_JND_COLOR_DELTA)
     if (frame.has_alpha_channel and mean_alpha < config.alpha_opacity_threshold) or region.origin_pass in {
-        "alpha_partial",
-        "alpha_zero_rgb",
+        PassId.ALPHA_PARTIAL,
+        PassId.ALPHA_ZERO_RGB,
     }:
-        flags.append("ALPHA_TRANSPARENCY_CAMOUFLAGE")
+        flags.append(AnomalyFlag.ALPHA_TRANSPARENCY_CAMOUFLAGE)
     if h < config.micro_text_height_px:
-        flags.append("MICRO_TEXT_ANOMALY")
-    if region.origin_pass == "edge_frequency":
-        flags.append("FREQUENCY_EDGE_CAMOUFLAGE")
-    if region.origin_pass == "perceptual_chroma":
-        flags.append("CHROMINANCE_CAMOUFLAGE")
+        flags.append(AnomalyFlag.MICRO_TEXT_ANOMALY)
+    if region.origin_pass == PassId.EDGE_FREQUENCY:
+        flags.append(AnomalyFlag.FREQUENCY_EDGE_CAMOUFLAGE)
+    if region.origin_pass == PassId.PERCEPTUAL_CHROMA:
+        flags.append(AnomalyFlag.CHROMINANCE_CAMOUFLAGE)
     if region.frame_index > 0 and not frame.is_document_page:
-        flags.append("INACTIVE_FRAME_OBFUSCATION")
+        flags.append(AnomalyFlag.INACTIVE_FRAME_OBFUSCATION)
 
     # Margin bleed anomaly: flush within <= 6px of outer image border with compact glyph height (<= 14px)
     near_margin = (x <= 6) or (y <= 6) or ((x + w) >= img_w - 6) or ((y + h) >= img_h - 6)
     if near_margin and h <= 14:
-        flags.append("MARGIN_BLEED_PLACEMENT")
+        flags.append(AnomalyFlag.MARGIN_BLEED_PLACEMENT)
 
-    if region.origin_pass == "micro_upscale" and not (
-        "MICRO_TEXT_ANOMALY" in flags or "MARGIN_BLEED_PLACEMENT" in flags
+    if region.origin_pass == PassId.MICRO_UPSCALE and not (
+        AnomalyFlag.MICRO_TEXT_ANOMALY in flags or AnomalyFlag.MARGIN_BLEED_PLACEMENT in flags
     ):
-        flags.append("MICRO_TEXT_ANOMALY")
+        flags.append(AnomalyFlag.MICRO_TEXT_ANOMALY)
 
     # Any text NOT legible in Pass A ('baseline') is non-visible by definition
-    if region.origin_pass != "baseline" and not flags:
-        flags.append("ENHANCED_PASS_ONLY_RECOVERY")
+    if region.origin_pass != PassId.BASELINE and not flags:
+        flags.append(AnomalyFlag.ENHANCED_PASS_ONLY_RECOVERY)
 
     return tuple(dict.fromkeys(flags))
 
@@ -255,10 +255,10 @@ def _estimate_region_alpha(
         return 1.0
 
     mean_alpha = float(np.mean(alpha_crop[fg_mask])) / 255.0
-    if not frame.has_alpha_channel or region.origin_pass not in {"alpha_partial", "alpha_zero_rgb"}:
+    if not frame.has_alpha_channel or region.origin_pass not in {PassId.ALPHA_PARTIAL, PassId.ALPHA_ZERO_RGB}:
         return mean_alpha
 
-    if region.origin_pass == "alpha_zero_rgb":
+    if region.origin_pass == PassId.ALPHA_ZERO_RGB:
         low_a = alpha_crop < int(round(config.alpha_opacity_threshold * 255))
         if np.any(low_a):
             return float(np.mean(alpha_crop[low_a])) / 255.0
@@ -314,7 +314,7 @@ def profile_region_visibility(
     anomaly_flags = _collect_anomaly_flags(region, frame, config, contrast_ratio, delta_e, mean_alpha)
 
     is_visible = (
-        region.origin_pass == "baseline"
+        region.origin_pass == PassId.BASELINE
         and (region.frame_index == 0 or frame.is_document_page)
         and not anomaly_flags
     )

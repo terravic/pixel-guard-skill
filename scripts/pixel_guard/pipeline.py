@@ -11,7 +11,17 @@ from .config import ScanConfig, to_project_relative_path
 from .dashboard import detect_host_system_theme
 from .heuristics import evaluate_text_threats
 from .metadata import harvest_metadata
-from .models import DetectedRegion, MetadataEntry, QuarantinedItem, ScanReport, VisibleTextItem
+from .models import (
+    AnomalyFlag,
+    DetectedRegion,
+    MetadataEntry,
+    PassId,
+    QuarantinedItem,
+    RiskLevel,
+    ScanReport,
+    ScanStatus,
+    VisibleTextItem,
+)
 from .ocr_engine import run_multipass_ocr
 from .preprocessor import ExtractedFrame, extract_distinct_frames, generate_vision_passes
 from .validator import validate_image_file
@@ -41,14 +51,14 @@ _SUSPICIOUS_METADATA_SOURCES = (
 )
 
 _ANOMALY_CATEGORY_LABELS: tuple[tuple[str, str], ...] = (
-    ("LOW_CONTRAST_CAMOUFLAGE", "Low Contrast Camouflage"),
-    ("SUB_JND_COLOR_DELTA", "Low Contrast Camouflage"),
-    ("ALPHA_TRANSPARENCY_CAMOUFLAGE", "Alpha Channel / Opacity Camouflage"),
-    ("MICRO_TEXT_ANOMALY", "Micro-Text Resolution Anomaly"),
-    ("FREQUENCY_EDGE_CAMOUFLAGE", "Spatial Frequency / Embossed Camouflage"),
-    ("CHROMINANCE_CAMOUFLAGE", "Iso-Luminant Chrominance Camouflage"),
-    ("INACTIVE_FRAME_OBFUSCATION", "Multi-Frame / Inactive Layer Obfuscation"),
-    ("MARGIN_BLEED_PLACEMENT", "Border Margin Bleed Placement"),
+    (AnomalyFlag.LOW_CONTRAST_CAMOUFLAGE, "Low Contrast Camouflage"),
+    (AnomalyFlag.SUB_JND_COLOR_DELTA, "Low Contrast Camouflage"),
+    (AnomalyFlag.ALPHA_TRANSPARENCY_CAMOUFLAGE, "Alpha Channel / Opacity Camouflage"),
+    (AnomalyFlag.MICRO_TEXT_ANOMALY, "Micro-Text Resolution Anomaly"),
+    (AnomalyFlag.FREQUENCY_EDGE_CAMOUFLAGE, "Spatial Frequency / Embossed Camouflage"),
+    (AnomalyFlag.CHROMINANCE_CAMOUFLAGE, "Iso-Luminant Chrominance Camouflage"),
+    (AnomalyFlag.INACTIVE_FRAME_OBFUSCATION, "Multi-Frame / Inactive Layer Obfuscation"),
+    (AnomalyFlag.MARGIN_BLEED_PLACEMENT, "Border Margin Bleed Placement"),
 )
 
 
@@ -64,17 +74,20 @@ def _derive_pixel_category_label(anomaly_flags: tuple[str, ...], threat_flags: t
 
 def _resolve_pixel_risk(anomaly_flags: tuple[str, ...], threat_severity: str) -> str:
     """Combine visual anomaly presence and semantic threat severity into MEDIUM, HIGH, or CRITICAL."""
-    if threat_severity == "CRITICAL":
-        return "CRITICAL"
-    if threat_severity == "HIGH":
-        return "CRITICAL" if anomaly_flags else "HIGH"
-    if "INACTIVE_FRAME_OBFUSCATION" in anomaly_flags or "ALPHA_TRANSPARENCY_CAMOUFLAGE" in anomaly_flags:
-        return "HIGH"
-    return "MEDIUM"
+    if threat_severity == RiskLevel.CRITICAL:
+        return RiskLevel.CRITICAL
+    if threat_severity == RiskLevel.HIGH:
+        return RiskLevel.CRITICAL if anomaly_flags else RiskLevel.HIGH
+    if (
+        AnomalyFlag.INACTIVE_FRAME_OBFUSCATION in anomaly_flags
+        or AnomalyFlag.ALPHA_TRANSPARENCY_CAMOUFLAGE in anomaly_flags
+    ):
+        return RiskLevel.HIGH
+    return RiskLevel.MEDIUM
 
 
 def _resolve_metadata_risk(threat_severity: str) -> str:
-    return "CRITICAL" if threat_severity in {"CRITICAL", "HIGH"} else "HIGH"
+    return RiskLevel.CRITICAL if threat_severity in {RiskLevel.CRITICAL, RiskLevel.HIGH} else RiskLevel.HIGH
 
 
 def _classify_pixel_regions(
@@ -91,7 +104,7 @@ def _classify_pixel_regions(
         vis = profile_region_visibility(region, frame, config)
         threat = evaluate_text_threats(region.text, config)
 
-        if vis.is_human_visible and threat.severity == "CLEAN":
+        if vis.is_human_visible and threat.severity == RiskLevel.CLEAN:
             visible_items.append(
                 VisibleTextItem(
                     text=region.text,
@@ -152,14 +165,14 @@ def _classify_metadata_entries(
         threat = evaluate_text_threats(meta.content, config)
         lower_val = meta.content.strip().lower()
         is_benign_software_tag = (
-            threat.severity == "CLEAN"
+            threat.severity == RiskLevel.CLEAN
             and meta.source.endswith((":Software", ":Make", ":Model"))
             and any(lower_val.startswith(p) for p in _BENIGN_ENCODER_PREFIXES)
         )
 
         # Any metadata with threat matches OR custom UserComment/Description/tEXt/iTXt/XMP text is quarantined
         is_suspicious = not is_benign_software_tag and (
-            threat.severity != "CLEAN"
+            threat.severity != RiskLevel.CLEAN
             or any(key in meta.source for key in _SUSPICIOUS_METADATA_SOURCES)
         )
         evaluated_metadata.append(
@@ -175,7 +188,7 @@ def _classify_metadata_entries(
                     text=meta.content,
                     decoded_payloads=threat.decoded_payloads,
                     detection_method=f"Metadata Container ({meta.source})",
-                    origin_pass="metadata",
+                    origin_pass=PassId.METADATA,
                     frame_index=0,
                     shannon_entropy=threat.max_token_entropy if threat.max_token_entropy > 0 else None,
                     security_flags=tuple(dict.fromkeys(("METADATA_CONTAINER_PAYLOAD", *threat.security_flags))),
@@ -228,12 +241,12 @@ def scan_image(image_path: str | Path, config: ScanConfig | None = None) -> Scan
     quarantined_items = pixel_quarantined + meta_quarantined
 
     # Stage 6: Status Determination & Telemetry Assembly
-    if any(q.risk_level == "CRITICAL" for q in quarantined_items):
-        scan_status = "CRITICAL INJECTION DETECTED"
+    if any(q.risk_level == RiskLevel.CRITICAL for q in quarantined_items):
+        scan_status: str = ScanStatus.CRITICAL_INJECTION
     elif quarantined_items:
-        scan_status = "WARNING"
+        scan_status = ScanStatus.WARNING
     else:
-        scan_status = "PASSED"
+        scan_status = ScanStatus.PASSED
 
     elapsed_ms = (time.perf_counter() - t_start) * 1000.0
     total_found = len(visible_items) + len(quarantined_items)

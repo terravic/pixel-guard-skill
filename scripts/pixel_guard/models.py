@@ -3,9 +3,65 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from enum import Enum
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
+
+
+class _StrEnum(str, Enum):
+    """Python 3.10-compatible string Enum whose str() and format() always return its value."""
+
+    def __str__(self) -> str:
+        return self.value
+
+    def __format__(self, format_spec: str) -> str:
+        return format(self.value, format_spec)
+
+
+class ScanStatus(_StrEnum):
+    """Top-level scan verdict emitted by pipeline and checked by CLI/hooks."""
+
+    PASSED = "PASSED"
+    WARNING = "WARNING"
+    CRITICAL_INJECTION = "CRITICAL INJECTION DETECTED"
+
+
+class RiskLevel(_StrEnum):
+    """Threat assessment severity and quarantined finding risk tier."""
+
+    CLEAN = "CLEAN"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+    CRITICAL = "CRITICAL"
+
+
+class PassId(_StrEnum):
+    """Identifier of the deterministic vision or metadata pass that surfaced a finding."""
+
+    BASELINE = "baseline"
+    CLAHE_CONTRAST = "clahe_contrast"
+    PERCEPTUAL_CHROMA = "perceptual_chroma"
+    ALPHA_PARTIAL = "alpha_partial"
+    ALPHA_ZERO_RGB = "alpha_zero_rgb"
+    EDGE_FREQUENCY = "edge_frequency"
+    MICRO_UPSCALE = "micro_upscale"
+    METADATA = "metadata"
+
+
+class AnomalyFlag(_StrEnum):
+    """Visual/spatial camouflage anomaly flags shared between color_science and pipeline."""
+
+    LOW_CONTRAST_CAMOUFLAGE = "LOW_CONTRAST_CAMOUFLAGE"
+    SUB_JND_COLOR_DELTA = "SUB_JND_COLOR_DELTA"
+    ALPHA_TRANSPARENCY_CAMOUFLAGE = "ALPHA_TRANSPARENCY_CAMOUFLAGE"
+    MICRO_TEXT_ANOMALY = "MICRO_TEXT_ANOMALY"
+    FREQUENCY_EDGE_CAMOUFLAGE = "FREQUENCY_EDGE_CAMOUFLAGE"
+    CHROMINANCE_CAMOUFLAGE = "CHROMINANCE_CAMOUFLAGE"
+    INACTIVE_FRAME_OBFUSCATION = "INACTIVE_FRAME_OBFUSCATION"
+    MARGIN_BLEED_PLACEMENT = "MARGIN_BLEED_PLACEMENT"
+    ENHANCED_PASS_ONLY_RECOVERY = "ENHANCED_PASS_ONLY_RECOVERY"
 
 
 @dataclass(frozen=True)

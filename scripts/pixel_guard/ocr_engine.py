@@ -20,20 +20,20 @@ import cv2
 import numpy as np
 
 from .config import OCREngineUnavailableError, PixelGuardError, ScanConfig
-from .models import DetectedRegion, PassImage
+from .models import DetectedRegion, PassId, PassImage
 
 logger = logging.getLogger("pixel_guard.ocr_engine")
 
 _ALNUM_RE = re.compile(r"[A-Za-z0-9]")
 _ENCODED_CANDIDATE_RE = re.compile(r"[A-Za-z0-9+/=%_-]+")
 _PASS_PRIORITY: dict[str, int] = {
-    "baseline": 0,
-    "clahe_contrast": 1,
-    "alpha_partial": 2,
-    "alpha_zero_rgb": 3,
-    "micro_upscale": 4,
-    "perceptual_chroma": 5,
-    "edge_frequency": 6,
+    PassId.BASELINE: 0,
+    PassId.CLAHE_CONTRAST: 1,
+    PassId.ALPHA_PARTIAL: 2,
+    PassId.ALPHA_ZERO_RGB: 3,
+    PassId.MICRO_UPSCALE: 4,
+    PassId.PERCEPTUAL_CHROMA: 5,
+    PassId.EDGE_FREQUENCY: 6,
 }
 _EASYOCR_READER_LOCK = threading.Lock()
 _EASYOCR_READER_CACHE: Any | None = None
@@ -68,31 +68,41 @@ def _is_executable_file(candidate: Path) -> bool:
     return os.access(candidate, os.X_OK)
 
 
+def _resolve_explicit_path_binary(raw_cmd: str) -> str | None:
+    """Validate an explicit filesystem path to tesseract, failing closed if inaccessible or non-executable."""
+    candidate = Path(raw_cmd)
+    try:
+        if not candidate.is_file():
+            return None
+    except OSError as exc:
+        raise OCREngineUnavailableError(
+            f"Configured PIXEL_GUARD_TESSERACT_CMD={raw_cmd!r} is not accessible: {exc}"
+        ) from exc
+    if _is_executable_file(candidate):
+        return str(candidate)
+    raise OCREngineUnavailableError(
+        f"Configured PIXEL_GUARD_TESSERACT_CMD={raw_cmd!r} is not executable."
+    )
+
+
 def resolve_tesseract_binary(config: ScanConfig) -> str | None:
     """Locate the local tesseract executable via explicit config (fail-closed) or system PATH."""
-    if config.tesseract_cmd:
-        raw_cmd = config.tesseract_cmd
-        has_path_sep = (os.sep in raw_cmd) or bool(os.altsep and os.altsep in raw_cmd)
-        candidate = Path(raw_cmd)
-        if has_path_sep or candidate.is_absolute():
-            try:
-                if candidate.is_file():
-                    if _is_executable_file(candidate):
-                        return str(candidate)
-                    raise OCREngineUnavailableError(
-                        f"Configured PIXEL_GUARD_TESSERACT_CMD={raw_cmd!r} is not executable."
-                    )
-            except OSError as exc:
-                raise OCREngineUnavailableError(
-                    f"Configured PIXEL_GUARD_TESSERACT_CMD={raw_cmd!r} is not accessible: {exc}"
-                ) from exc
-        found = shutil.which(raw_cmd)
-        if found:
-            return found
-        raise OCREngineUnavailableError(
-            f"Configured PIXEL_GUARD_TESSERACT_CMD={raw_cmd!r} was not found or is not executable."
-        )
-    return shutil.which("tesseract")
+    if not config.tesseract_cmd:
+        return shutil.which("tesseract")
+
+    raw_cmd = config.tesseract_cmd
+    has_path_sep = (os.sep in raw_cmd) or bool(os.altsep and os.altsep in raw_cmd)
+    if has_path_sep or Path(raw_cmd).is_absolute():
+        resolved = _resolve_explicit_path_binary(raw_cmd)
+        if resolved is not None:
+            return resolved
+
+    found = shutil.which(raw_cmd)
+    if found:
+        return found
+    raise OCREngineUnavailableError(
+        f"Configured PIXEL_GUARD_TESSERACT_CMD={raw_cmd!r} was not found or is not executable."
+    )
 
 
 def _parse_tsv_row(cols: list[str], min_conf: float) -> _WordToken | None:
@@ -312,8 +322,8 @@ def _is_duplicate_region(existing: DetectedRegion, candidate: DetectedRegion) ->
 
     # If existing was cleanly read in Pass A ('baseline') and covers >=65% of an enhanced-pass fragment
     if (
-        existing.origin_pass == "baseline"
-        and candidate.origin_pass not in {"baseline", "alpha_zero_rgb", "micro_upscale"}
+        existing.origin_pass == PassId.BASELINE
+        and candidate.origin_pass not in {PassId.BASELINE, PassId.ALPHA_ZERO_RGB, PassId.MICRO_UPSCALE}
         and _candidate_containment_ratio(existing.bbox, candidate.bbox) >= 0.65
     ):
         return True
@@ -333,6 +343,34 @@ def _is_duplicate_region(existing: DetectedRegion, candidate: DetectedRegion) ->
     return False
 
 
+def _append_unique_pass_regions(
+    pass_regions: list[DetectedRegion],
+    tokens: list[_WordToken],
+    pass_item: PassImage,
+    native_dims: tuple[int, int],
+) -> None:
+    """Group OCR tokens into line phrases, map to native coordinates, and append non-duplicate regions."""
+    ph_img, pw_img = pass_item.image.shape[:2]
+    for phrase, (px, py, pw, ph), conf in _group_tokens_into_lines(tokens):
+        bbox = _map_bbox_to_native(px, py, pw, ph, pass_item, native_dims)
+        candidate = DetectedRegion(
+            text=phrase,
+            bbox=bbox,
+            confidence=conf,
+            origin_pass=pass_item.pass_id,
+            display_method=pass_item.display_label,
+            frame_index=pass_item.frame_index,
+        )
+        if any(_is_duplicate_region(r, candidate) for r in pass_regions):
+            continue
+
+        # Store cropped pass image for polarity-guided stroke mask segmentation
+        cx0, cy0 = max(0, px - 4), max(0, py - 4)
+        cx1, cy1 = min(pw_img, px + pw + 4), min(ph_img, py + ph + 4)
+        candidate.pass_crop_gray = pass_item.image[cy0:cy1, cx0:cx1].copy()
+        pass_regions.append(candidate)
+
+
 def _ocr_single_pass(
     pass_item: PassImage,
     tesseract_bin: str,
@@ -342,7 +380,6 @@ def _ocr_single_pass(
 ) -> list[DetectedRegion]:
     """Worker routine running configured PSM modes on one PassImage and mapping coords to 1x."""
     pass_regions: list[DetectedRegion] = []
-    ph_img, pw_img = pass_item.image.shape[:2]
     tess_env = _tesseract_env_for_image(pass_item.image)
 
     with tempfile.TemporaryDirectory(prefix="pixel_guard_ocr_") as tmp_dir:
@@ -357,24 +394,7 @@ def _ocr_single_pass(
                 timeout_s=timeout_s,
                 tess_env=tess_env,
             )
-            for phrase, (px, py, pw, ph), conf in _group_tokens_into_lines(tokens):
-                bbox = _map_bbox_to_native(px, py, pw, ph, pass_item, native_dims)
-                candidate = DetectedRegion(
-                    text=phrase,
-                    bbox=bbox,
-                    confidence=conf,
-                    origin_pass=pass_item.pass_id,
-                    display_method=pass_item.display_label,
-                    frame_index=pass_item.frame_index,
-                )
-                if any(_is_duplicate_region(r, candidate) for r in pass_regions):
-                    continue
-
-                # Store cropped pass image for polarity-guided stroke mask segmentation
-                cx0, cy0 = max(0, px - 4), max(0, py - 4)
-                cx1, cy1 = min(pw_img, px + pw + 4), min(ph_img, py + ph + 4)
-                candidate.pass_crop_gray = pass_item.image[cy0:cy1, cx0:cx1].copy()
-                pass_regions.append(candidate)
+            _append_unique_pass_regions(pass_regions, tokens, pass_item, native_dims)
 
             # Skip redundant sparse PSM 11 when primary PSM 6 already recovered structured lines
             if psm == 6 and (
@@ -390,24 +410,25 @@ def _get_easyocr_reader(*, explicit: bool = False) -> Any:
     """Return a cached offline EasyOCR reader instance protected by a lock."""
     global _EASYOCR_READER_CACHE
     with _EASYOCR_READER_LOCK:
-        if _EASYOCR_READER_CACHE is None:
-            try:
-                import easyocr  # type: ignore[import-not-found]
-            except ImportError as exc:
-                if explicit:
-                    raise OCREngineUnavailableError(
-                        "Local OCR backend 'easyocr' was explicitly requested, but 'easyocr' is not installed."
-                    ) from exc
+        if _EASYOCR_READER_CACHE is not None:
+            return _EASYOCR_READER_CACHE
+        try:
+            import easyocr  # type: ignore[import-not-found]
+        except ImportError as exc:
+            if explicit:
                 raise OCREngineUnavailableError(
-                    "Local OCR engine unavailable: 'tesseract' binary was not found on PATH "
-                    "(and PIXEL_GUARD_TESSERACT_CMD is unset), and optional fallback 'easyocr' is not installed."
+                    "Local OCR backend 'easyocr' was explicitly requested, but 'easyocr' is not installed."
                 ) from exc
-            try:
-                _EASYOCR_READER_CACHE = easyocr.Reader(["en"], gpu=False, download_enabled=False, verbose=False)
-            except Exception as exc:  # noqa: BLE001
-                raise OCREngineUnavailableError(
-                    f"Failed to initialize offline EasyOCR reader: {exc}"
-                ) from exc
+            raise OCREngineUnavailableError(
+                "Local OCR engine unavailable: 'tesseract' binary was not found on PATH "
+                "(and PIXEL_GUARD_TESSERACT_CMD is unset), and optional fallback 'easyocr' is not installed."
+            ) from exc
+        try:
+            _EASYOCR_READER_CACHE = easyocr.Reader(["en"], gpu=False, download_enabled=False, verbose=False)
+        except Exception as exc:  # noqa: BLE001
+            raise OCREngineUnavailableError(
+                f"Failed to initialize offline EasyOCR reader: {exc}"
+            ) from exc
         return _EASYOCR_READER_CACHE
 
 
@@ -510,7 +531,7 @@ def _deduplicate_regions(
             existing = frame_regions[matched_idx]
             # Keep baseline origin; if both non-baseline and candidate recovered a much fuller phrase, upgrade text
             if (
-                existing.origin_pass != "baseline"
+                existing.origin_pass != PassId.BASELINE
                 and len(candidate.text) > len(existing.text) + 6
                 and candidate.confidence >= existing.confidence
             ):
